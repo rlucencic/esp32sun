@@ -1,0 +1,36 @@
+# The sun4c machine's tests (make -C components/sun4c/test test): test PROMs
+# assembled by LLVM (clang's preprocessor, llvm-mc for SPARC V7, no linker:
+# the PROMs are written for address 0), run by machine_test.
+SPARC   := ../../sparc
+SUN4C   := ..
+BUILD   := build
+LLVM    ?= /usr/lib/llvm-18/bin
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include
+SRCS    := machine_test.c $(wildcard $(SUN4C)/*.c) $(SPARC)/sparc.c
+HDRS    := $(wildcard $(SUN4C)/include/*.h) $(SPARC)/include/sparc.h
+PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
+
+all: $(BUILD)/machine_test $(BUILD)/chips_test $(PROMS)
+
+$(BUILD)/chips_test: chips_test.c $(SUN4C)/z8530.c $(SUN4C)/mk48t02.c $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) chips_test.c $(SUN4C)/z8530.c $(SUN4C)/mk48t02.c -o $@
+
+$(BUILD)/machine_test: $(SRCS) $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(SRCS) -o $@
+
+$(BUILD)/%.bin: %.S prom.h
+	@mkdir -p $(BUILD)
+	$(LLVM)/clang -E -P -x assembler-with-cpp $< -o $(BUILD)/$*.s
+	$(LLVM)/llvm-mc -triple=sparc -mcpu=v7 -filetype=obj $(BUILD)/$*.s -o $(BUILD)/$*.o
+	$(LLVM)/llvm-objcopy -O binary -j .text $(BUILD)/$*.o $@
+
+test: all
+	$(BUILD)/chips_test
+	$(BUILD)/machine_test $(BUILD)
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all test clean

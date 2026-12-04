@@ -1,0 +1,15 @@
+build/
+build-tab5/
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+dependencies.lock.esp32p4
+components/*/host/build/
+components/*/test/build/
+roms/*.rom
+roms/*.ROM
+__pycache__/
+*.ppm
+.DS_Store
+.vscode

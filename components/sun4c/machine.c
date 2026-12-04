@@ -1,0 +1,823 @@
+/*
+ * The sun4c machine around the CPU (sun4c.h): the CPU's bus, control space,
+ * physical space, the counters, the interrupts, the resets. From the
+ * SPARCstation-1 Programmer's Model (PM) and the S4 Chip Set specification
+ * (S4), as docs/hardware.md has them.
+ *
+ * Registers narrower than an access: a byte register answers at every byte
+ * address its device decodes (a wider access reads it in every lane, a
+ * wider write leaves the last lane's byte, the value's low byte); a word
+ * register gives an access the lanes it covers. Neither document says what
+ * the hardware does there.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "sun4c.h"
+
+/* Physical space's devices (type 1, PA27:24), their first access logged */
+enum {
+    DEV_KBD_SCC, DEV_SERIAL_SCC, DEV_NVRAM, DEV_COUNTERS, DEV_MEMERR, DEV_INTREG, DEV_EPROM, DEV_PRIVATE,
+    DEV_SBUS0, DEV_SBUS1, DEV_SBUS2, DEV_SBUS3, DEV_ASI, DEV_SYSTEM, DEV_VME,
+};
+
+static const char *const s_dev_names[] = {
+    "the keyboard and mouse SCC (0xF0000000)", "the serial ports' SCC (0xF1000000)",
+    "the NVRAM, clock and ID PROM (0xF2000000)", "the counters", "the memory error register",
+    "the interrupt register", "the EPROM", "the floppy, audio or auxiliary register (0xF7000000)",
+    "SBus slot 0 (DMA, SCSI, Ethernet)", "SBus slot 1", "SBus slot 2", "SBus slot 3",
+    "an address space with nothing in it", "system space's reserved addresses", "VME space (type 2-3)",
+};
+
+/* An absent device: a timeout, its first access logged */
+static int absent(sun4c_t *m, int dev, uint32_t addr)
+{
+    if (!(m->logged & (1u << dev))) {
+        m->logged |= 1u << dev;
+        if (m->cfg.log) {
+            char text[200];
+            snprintf(text, sizeof(text), "%s: not emulated, a timeout (address %08X, PC %08X)", s_dev_names[dev],
+                     (unsigned)addr, (unsigned)m->cpu.pc);
+            m->cfg.log(m->cfg.ctx, text);
+        }
+    }
+    return SUN4C_SER_TIMEOUT;
+}
+
+static inline uint32_t mask_of(int size)
+{
+    return size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1;
+}
+
+/* A word register's lanes an access at `a` covers */
+static inline uint32_t lanes_get(uint32_t word, uint32_t a, int size)
+{
+    return (word >> (8 * (4 - (a & 3) - size))) & mask_of(size);
+}
+
+static inline uint32_t lanes_put(uint32_t word, uint32_t a, int size, uint32_t v)
+{
+    int sh = 8 * (4 - (int)(a & 3) - size);
+    return (word & ~(mask_of(size) << sh)) | (v & mask_of(size)) << sh;
+}
+
+/* A byte register at every byte: read in each lane */
+static inline uint32_t byte_lanes(uint8_t b, int size)
+{
+    return b * (0x01010101u & mask_of(size));
+}
+
+/* ---- Interrupts ---- */
+
+static void update_irl(sun4c_t *m)
+{
+    int level = 0;
+    if (m->intreg & 0x01) {                             /* enable all */
+        uint32_t pend = 0;
+        for (int l = 1; l < 16; l++) {
+            pend |= m->irq[l] ? 1u << l : 0;
+        }
+        pend |= m->counter[0].reached ? 1u << 10 : 0;
+        pend |= m->counter[1].reached ? 1u << 14 : 0;
+        pend |= (m->intreg & 0x02) ? 1u << 1 : 0;       /* software requests */
+        pend |= (m->intreg & 0x04) ? 1u << 4 : 0;
+        pend |= (m->intreg & 0x08) ? 1u << 6 : 0;
+        pend |= m->async_irq ? 1u << 15 : 0;
+        if (!(m->intreg & 0x10)) {                      /* the levels with an enable of their own */
+            pend &= ~(1u << 8);
+        }
+        if (!(m->intreg & 0x20)) {
+            pend &= ~(1u << 10);
+        }
+        if (!(m->intreg & 0x80)) {
+            pend &= ~(1u << 14);
+        }
+        while (pend >> (level + 1)) {
+            level++;
+        }
+    }
+    sparc_set_irl(&m->cpu, level);
+}
+
+void sun4c_irq(sun4c_t *m, int level, unsigned source, bool on)
+{
+    if (level > 0 && level < 16) {
+        m->irq[level] = (uint16_t)(on ? m->irq[level] | source : m->irq[level] & ~source);
+        update_irl(m);
+    }
+}
+
+/* ---- The counters (PM 4.2.1.4) ----
+ *
+ * Each counts microseconds; reaching its limit it goes back to 1 and sets
+ * the limit bit (the interrupt while it's set). Limit 0: it runs through
+ * 2^21 back to 0, the limit bit set there.
+ */
+#define COUNT_WRAP  (1u << 21)
+
+static void counter_plan(sun4c_t *m, sun4c_counter_t *c)
+{
+    uint32_t target = c->limit ? c->limit : COUNT_WRAP;
+    uint32_t steps = (target - c->base_val) & (COUNT_WRAP - 1);
+    if (steps == 0) {
+        steps = COUNT_WRAP;                             /* (a limit of 1, or the count written there) */
+    }
+    c->next = c->base_clk + (uint64_t)steps * m->clk_us;
+}
+
+static uint32_t counter_value(const sun4c_t *m, const sun4c_counter_t *c)
+{
+    return (c->base_val + (uint32_t)((m->cpu.clk - c->base_clk) / m->clk_us)) & (COUNT_WRAP - 1);
+}
+
+static void plan_events(sun4c_t *m)
+{
+    uint64_t t = m->counter[0].next < m->counter[1].next ? m->counter[0].next : m->counter[1].next;
+    for (int i = 0; i < 2; i++) {
+        uint64_t s = z8530_next_event(&m->scc[i]);
+        t = s < t ? s : t;
+    }
+    m->next_event = t;
+}
+
+/* The counters' and the SCCs' events due by now */
+static void events(sun4c_t *m)
+{
+    for (int i = 0; i < 2; i++) {
+        if (z8530_next_event(&m->scc[i]) <= m->cpu.clk) {
+            z8530_sync(&m->scc[i], m->cpu.clk);
+        }
+    }
+    bool changed = false;
+    for (int i = 0; i < 2; i++) {
+        sun4c_counter_t *c = &m->counter[i];
+        while (m->cpu.clk >= c->next) {
+            c->base_clk = c->next;
+            c->base_val = c->limit ? 1 : 0;
+            c->reached = true;
+            changed = true;
+            counter_plan(m, c);
+        }
+    }
+    plan_events(m);
+    if (changed) {
+        update_irl(m);
+    }
+}
+
+/* A device's next event may be sooner: the CPU's slice ends there */
+static void soon(sun4c_t *m)
+{
+    plan_events(m);
+    if (m->next_event < m->cpu.until) {
+        m->cpu.until = m->next_event;
+    }
+}
+
+static void counter_restart(sun4c_t *m, sun4c_counter_t *c, uint32_t value)
+{
+    c->base_clk = m->cpu.clk;
+    c->base_val = value & (COUNT_WRAP - 1);
+    counter_plan(m, c);
+    soon(m);
+}
+
+/* Counter 0, limit 0, counter 1, limit 1: words, every 16 bytes */
+static uint32_t counters_get(sun4c_t *m, uint32_t pa)
+{
+    events(m);
+    const sun4c_counter_t *c = &m->counter[(pa >> 3) & 1];
+    return (c->reached ? 0x80000000u : 0) | ((pa & 4) ? c->limit : counter_value(m, c)) << 10;
+}
+
+static uint32_t counters_read(sun4c_t *m, uint32_t pa)
+{
+    uint32_t v = counters_get(m, pa);
+    if (pa & 4) {                                       /* the limit: reading clears the bit */
+        m->counter[(pa >> 3) & 1].reached = false;
+        update_irl(m);
+    }
+    return v;
+}
+
+static void counters_write(sun4c_t *m, uint32_t pa, uint32_t v)
+{
+    sun4c_counter_t *c = &m->counter[(pa >> 3) & 1];
+    if (pa & 4) {                                       /* a limit: the counter restarts at 1 */
+        c->limit = (v >> 10) & (COUNT_WRAP - 1);
+        counter_restart(m, c, 1);
+    } else {
+        counter_restart(m, c, v >> 10);
+    }
+}
+
+/* ---- The SCCs (PM 4.2.1.1-2): channel B's control and data at +0 and +2,
+ * A's at +4 and +6; bytes (a wider access: the byte in every lane) ---- */
+
+static uint32_t scc_read(sun4c_t *m, int which, uint32_t a, int size)
+{
+    uint8_t v = z8530_read(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, m->cpu.clk);
+    soon(m);
+    return byte_lanes(v, size);
+}
+
+static void scc_write(sun4c_t *m, int which, uint32_t a, int size, uint32_t v)
+{
+    z8530_write(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, (uint8_t)v, m->cpu.clk);
+    soon(m);
+}
+
+static void scc0_tx(void *ctx, int channel, uint8_t byte)
+{
+    sun4c_t *m = ctx;
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_A ? SUN4C_KEYBOARD : SUN4C_MOUSE, byte);
+    }
+}
+
+static void scc1_tx(void *ctx, int channel, uint8_t byte)
+{
+    sun4c_t *m = ctx;
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_A ? SUN4C_TTYA : SUN4C_TTYB, byte);
+    }
+}
+
+static void scc0_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 12, 1, on);
+}
+
+static void scc1_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 12, 2, on);
+}
+
+bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
+{
+    z8530_t *s = &m->scc[line == SUN4C_TTYA || line == SUN4C_TTYB ? 1 : 0];
+    int ch = line == SUN4C_TTYA || line == SUN4C_KEYBOARD ? Z8530_A : Z8530_B;
+    bool ok = z8530_receive(s, ch, byte, m->cpu.clk);
+    plan_events(m);
+    return ok;
+}
+
+/* ---- The auxiliary register (PM 4.2.1.10, at 0xF7400003): 7-6 read 1, 5
+ * density (1: the Sony drives give none), 4 diskette changed (1 while the
+ * drive is selected and holds no diskette: none here), 3-0 the outputs;
+ * all ones at reset ---- */
+
+static uint8_t aux_read(const sun4c_t *m)
+{
+    return (uint8_t)(0xE0 | ((m->aux & 0x08) ? 0x10 : 0) | (m->aux & 0x0F));
+}
+
+/* ---- Physical space ---- */
+
+/* Type 0: memory (PM 4.1). PA27 or PA26: a timeout; PA25:24 the set; an
+ * empty set loses writes and reads all ones; a 4 MB set shows four times
+ */
+static inline uint8_t *ram_at(const sun4c_t *m, uint32_t pa, bool *hole)
+{
+    *hole = false;
+    if (pa & 0x0C000000u) {
+        return NULL;
+    }
+    int set = (pa >> 24) & 3;
+    uint32_t mb = m->cfg.set_mb[set];
+    if (!mb || !m->cfg.set_ram[set]) {
+        *hole = true;
+        return NULL;
+    }
+    return m->cfg.set_ram[set] + (pa & ((mb << 20) - 1));
+}
+
+static inline uint32_t be_get(const uint8_t *p, int size)
+{
+    switch (size) {
+    case 1: return p[0];
+    case 2: return (uint32_t)p[0] << 8 | p[1];
+    default: return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    }
+}
+
+static inline void be_put(uint8_t *p, int size, uint32_t v)
+{
+    switch (size) {
+    case 1: p[0] = (uint8_t)v; break;
+    case 2: p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; break;
+    default: p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; break;
+    }
+}
+
+static inline uint32_t prom_word(const sun4c_t *m, uint32_t va, int size)
+{
+    return be_get(m->cfg.prom + (va & (m->info->prom_bytes - 1)), size);
+}
+
+/* Type 1: on-board I/O (PA27 0, PA26:24 the device) and the SBus slots
+ * (PA27 1, PA26:25 the slot). The EPROM takes its address from the virtual
+ * address's bits 16:0 (S4: the MMU's PA23:12 ignored)
+ */
+static unsigned io_read(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t *v)
+{
+    if (pa & 0x08000000u) {
+        return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
+    }
+    switch ((pa >> 24) & 7) {
+    case 0:
+    case 1:
+        *v = scc_read(m, (pa >> 24) & 1, pa, size);
+        return 0;
+    case 2:                                             /* the NVRAM and clock: bytes, any width */
+        if (!m->cfg.nvram) {
+            return absent(m, DEV_NVRAM, pa | 0xF0000000u);
+        }
+        *v = 0;
+        for (int i = 0; i < size; i++) {
+            *v = *v << 8 | mk48t02_read(&m->nvram, pa + (uint32_t)i);
+        }
+        return 0;
+    case 3:
+        *v = lanes_get(counters_read(m, pa & ~3u), pa, size);
+        return 0;
+    case 4: {
+        uint32_t w = m->memerr;
+        *v = lanes_get(w, pa, size);
+        m->memerr &= ~(lanes_put(0, pa, size, 0xFFFFFFFFu) & 0xCFu);    /* (E, M, the lanes: read clears) */
+        return 0;
+    }
+    case 5:
+        *v = byte_lanes(m->intreg, size);
+        return 0;
+    case 6:
+        *v = prom_word(m, va, size);
+        return 0;
+    case 7:
+        if (((pa >> 20) & 15) == 4) {
+            *v = byte_lanes(aux_read(m), size);
+            return 0;
+        }
+        return absent(m, DEV_PRIVATE, pa | 0xF0000000u);
+    default:
+        return absent(m, (pa >> 24) & 7, pa | 0xF0000000u);
+    }
+}
+
+static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
+{
+    if (pa & 0x08000000u) {
+        return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
+    }
+    switch ((pa >> 24) & 7) {
+    case 0:
+    case 1:
+        scc_write(m, (pa >> 24) & 1, pa, size, v);
+        return 0;
+    case 2:
+        if (!m->cfg.nvram) {
+            return absent(m, DEV_NVRAM, pa | 0xF0000000u);
+        }
+        for (int i = 0; i < size; i++) {
+            mk48t02_write(&m->nvram, pa + (uint32_t)i, (uint8_t)(v >> (8 * (size - 1 - i))));
+        }
+        return 0;
+    case 3:
+        counters_write(m, pa & ~3u, lanes_put(counters_get(m, pa & ~3u), pa, size, v));
+        return 0;
+    case 4:
+        m->memerr = lanes_put(m->memerr, pa, size, v) & 0xFF;
+        return 0;
+    case 5:
+        m->intreg = (uint8_t)v;
+        if (!(m->intreg & 0x01)) {
+            m->async_irq = false;                       /* (writing 0 there clears level 15) */
+        }
+        update_irl(m);
+        return 0;
+    case 6:
+        return 0;                                       /* (an EPROM: writes go nowhere) */
+    case 7:
+        if (((pa >> 20) & 15) == 4) {
+            m->aux = (uint8_t)(v & 0x0F);
+            return 0;
+        }
+        return absent(m, DEV_PRIVATE, pa | 0xF0000000u);
+    default:
+        return absent(m, (pa >> 24) & 7, pa | 0xF0000000u);
+    }
+}
+
+static unsigned phys_read(sun4c_t *m, int type, uint32_t pa, uint32_t va, int size, uint32_t *v)
+{
+    if (type == 0) {
+        bool hole;
+        uint8_t *p = ram_at(m, pa, &hole);
+        if (p) {
+            *v = be_get(p, size);
+            return 0;
+        }
+        if (hole) {
+            *v = mask_of(size);
+            return 0;
+        }
+        return SUN4C_SER_TIMEOUT;
+    }
+    if (type == 1) {
+        return io_read(m, pa, va, size, v);
+    }
+    return absent(m, DEV_VME, pa);
+}
+
+static unsigned phys_write(sun4c_t *m, int type, uint32_t pa, int size, uint32_t v)
+{
+    if (type == 0) {
+        bool hole;
+        uint8_t *p = ram_at(m, pa, &hole);
+        if (p) {
+            be_put(p, size, v);
+            return 0;
+        }
+        return hole ? 0 : SUN4C_SER_TIMEOUT;
+    }
+    if (type == 1) {
+        return io_write(m, pa, size, v);
+    }
+    return absent(m, DEV_VME, pa);
+}
+
+/* ---- Control space (PM 3, 7) ---- */
+
+static unsigned system_read(sun4c_t *m, uint32_t a, int size, uint32_t *v)
+{
+    switch (a >> 28) {
+    case 0x3:                                           /* the context: A0 0 the MMU's, 1 the cache's */
+        *v = 0;
+        for (int i = 0; i < size; i++) {
+            *v = *v << 8 | (((a + i) & 1) ? m->cache_ctx : m->mmu.ctx);
+        }
+        return 0;
+    case 0x4:
+        *v = byte_lanes(m->sysen, size);
+        return 0;
+    case 0x6: {                                         /* the bus error registers: reading clears */
+        uint32_t *r = (a & 8) ? ((a & 4) ? &m->asevar : &m->aser) : ((a & 4) ? &m->sevar : &m->ser);
+        *v = lanes_get(*r, a, size);
+        if (r == &m->ser || r == &m->aser) {
+            *r = lanes_put(*r, a, size, 0);
+        }
+        return 0;
+    }
+    case 0x7:                                           /* the diagnostic register: none, acknowledged */
+        *v = 0;
+        return 0;
+    case 0x8:
+        *v = lanes_get(m->cache_tag[(a >> 4) & 0xFFF], a, size);
+        return 0;
+    case 0x9:
+        *v = be_get(&m->cache_data[a & 0xFFFF], size);
+        return 0;
+    case 0xF:                                           /* the serial ports' SCC, past the MMU */
+        *v = scc_read(m, 1, a, size);
+        return 0;
+    default:
+        return absent(m, DEV_SYSTEM, a);
+    }
+}
+
+static unsigned system_write(sun4c_t *m, uint32_t a, int size, uint32_t v)
+{
+    switch (a >> 28) {
+    case 0x3:
+        m->mmu.ctx = m->cache_ctx = (uint8_t)(v & (SUN4C_CONTEXTS - 1));
+        m->mmu_gen++;
+        return 0;
+    case 0x4: {
+        uint8_t before = m->sysen;
+        m->sysen = (uint8_t)(v & 0xB4);                 /* (bit 0, diag, always 0; 6, 3, 1 reserved) */
+        m->mmu_gen++;
+        if ((m->sysen & 0x04) && !(before & 0x04)) {
+            m->reset_pending = true;                    /* a software reset */
+            sparc_end_run(&m->cpu);
+        }
+        return 0;
+    }
+    case 0x6: {
+        uint32_t *r = (a & 8) ? ((a & 4) ? &m->asevar : &m->aser) : ((a & 4) ? &m->sevar : &m->ser);
+        *r = lanes_put(*r, a, size, v);
+        return 0;
+    }
+    case 0x7:
+        return 0;
+    case 0x8: {
+        uint32_t *t = &m->cache_tag[(a >> 4) & 0xFFF];
+        *t = lanes_put(*t, a, size, v);
+        return 0;
+    }
+    case 0x9:
+        be_put(&m->cache_data[a & 0xFFFF], size, v);
+        return 0;
+    case 0xF:
+        scc_write(m, 1, a, size, v);
+        return 0;
+    default:
+        return absent(m, DEV_SYSTEM, a);
+    }
+}
+
+/* ---- The CPU's bus ---- */
+
+static inline bool boot_state(const sun4c_t *m)
+{
+    return !(m->sysen & 0x80);
+}
+
+static int fault(sun4c_t *m, unsigned bits, uint32_t va, bool write)
+{
+    m->ser = (m->ser & ~(uint32_t)SUN4C_SER_WRITE) | bits | (write ? SUN4C_SER_WRITE : 0);
+    m->sevar = va;
+    return 1;
+}
+
+/* The host memory behind a translated page: RAM, or the EPROM (by VA16:12) */
+static const uint8_t *page_base(const sun4c_t *m, int type, uint32_t pa, uint32_t va)
+{
+    if (type == 0) {
+        bool hole;
+        return ram_at(m, pa & ~0xFFFu, &hole);
+    }
+    if (type == 1 && ((pa >> 24) & 15) == 6) {
+        return m->cfg.prom + (va & (m->info->prom_bytes - 1) & ~0xFFFu);
+    }
+    return NULL;
+}
+
+static inline void tlb_fill(sun4c_t *m, sun4c_tlb_t *t, uint32_t tag, const uint8_t *base)
+{
+    t->tag = tag;
+    t->gen = m->mmu_gen;
+    t->base = base;
+}
+
+static int bus_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
+{
+    sun4c_t *m = ctx;
+    const bool super = asi == SPARC_ASI_SUPER_INSN;
+    const uint32_t tag = (addr & ~0xFFFu) | super;
+    sun4c_tlb_t *t = &m->itlb[(addr >> 12) & 63];
+    if (t->tag == tag && t->gen == m->mmu_gen) {
+        *insn = be_get(t->base + (addr & 0xFFF), 4);
+        return 0;
+    }
+    if (super && boot_state(m)) {                       /* boot state: the EPROM, whatever the MMU says */
+        tlb_fill(m, t, tag, m->cfg.prom + (addr & (m->info->prom_bytes - 1) & ~0xFFFu));
+        *insn = prom_word(m, addr, 4);
+        return 0;
+    }
+    uint32_t pa;
+    int type;
+    unsigned e = sun4c_mmu_translate(&m->mmu, addr, super, SUN4C_FETCH, &pa, &type);
+    if (!e) {
+        const uint8_t *base = page_base(m, type, pa, addr);
+        if (base) {
+            tlb_fill(m, t, tag, base);
+            *insn = be_get(base + (addr & 0xFFF), 4);
+            return 0;
+        }
+        e = phys_read(m, type, pa, addr, 4, insn);
+    }
+    return e ? fault(m, e, addr, false) : 0;
+}
+
+static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
+{
+    sun4c_t *m = ctx;
+    unsigned e;
+    switch (asi) {
+    case SPARC_ASI_SUPER_INSN:
+        if (boot_state(m)) {                            /* (the bus's ASI: a fetch to the cache chip) */
+            *v = prom_word(m, addr, size);
+            return 0;
+        }
+        /* fall through */
+    case SPARC_ASI_USER_INSN:
+    case SPARC_ASI_USER_DATA:
+    case SPARC_ASI_SUPER_DATA: {
+        const uint32_t tag = (addr & ~0xFFFu) | (asi & 1);
+        sun4c_tlb_t *t = &m->rtlb[(addr >> 12) & 63];
+        if (t->tag == tag && t->gen == m->mmu_gen && asi != SPARC_ASI_USER_INSN) {
+            *v = be_get(t->base + (addr & 0xFFF), size);
+            return 0;
+        }
+        uint32_t pa;
+        int type;
+        e = sun4c_mmu_translate(&m->mmu, addr, asi & 1, SUN4C_READ, &pa, &type);
+        if (!e) {
+            const uint8_t *base = page_base(m, type, pa, addr);
+            if (base && asi != SPARC_ASI_USER_INSN) {
+                tlb_fill(m, t, tag, base);
+                *v = be_get(base + (addr & 0xFFF), size);
+                return 0;
+            }
+            e = phys_read(m, type, pa, addr, size, v);
+        }
+        break;
+    }
+    case 2:
+        e = system_read(m, addr, size, v);
+        break;
+    case 3:
+        *v = byte_lanes(sun4c_mmu_seg_read(&m->mmu, addr), size);
+        return 0;
+    case 4:
+        *v = lanes_get(sun4c_mmu_pte_read(&m->mmu, addr), addr, size);
+        return 0;
+    case 0xC: case 0xD: case 0xE:                       /* the flushes: no cache emulated */
+        *v = 0;
+        return 0;
+    default:
+        e = absent(m, DEV_ASI, addr);
+        break;
+    }
+    return e ? fault(m, e, addr, false) : 0;
+}
+
+static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
+{
+    sun4c_t *m = ctx;
+    unsigned e;
+    switch (asi) {
+    case SPARC_ASI_USER_INSN:
+    case SPARC_ASI_SUPER_INSN:
+    case SPARC_ASI_USER_DATA:
+    case SPARC_ASI_SUPER_DATA: {
+        const uint32_t tag = (addr & ~0xFFFu) | (asi & 1);
+        sun4c_tlb_t *t = &m->wtlb[(addr >> 12) & 63];
+        if (t->tag == tag && t->gen == m->mmu_gen && (asi == SPARC_ASI_USER_DATA || asi == SPARC_ASI_SUPER_DATA)) {
+            be_put((uint8_t *)t->base + (addr & 0xFFF), size, v);
+            return 0;
+        }
+        uint32_t pa;
+        int type;
+        e = sun4c_mmu_translate(&m->mmu, addr, asi & 1, SUN4C_WRITE, &pa, &type);
+        if (!e) {
+            if (type == 0 && (asi == SPARC_ASI_USER_DATA || asi == SPARC_ASI_SUPER_DATA)) {
+                const uint8_t *base = page_base(m, type, pa, addr);
+                if (base) {
+                    tlb_fill(m, t, tag, base);
+                    be_put((uint8_t *)base + (addr & 0xFFF), size, v);
+                    return 0;
+                }
+            }
+            e = phys_write(m, type, pa, size, v);
+        }
+        break;
+    }
+    case 2:
+        e = system_write(m, addr, size, v);
+        break;
+    case 3:
+        sun4c_mmu_seg_write(&m->mmu, addr, (uint8_t)v);
+        m->mmu_gen++;
+        return 0;
+    case 4:
+        sun4c_mmu_pte_write(&m->mmu, addr, lanes_put(sun4c_mmu_pte_read(&m->mmu, addr), addr, size, v));
+        m->mmu_gen++;
+        return 0;
+    case 0xC: case 0xD: case 0xE:
+        return 0;
+    default:
+        e = absent(m, DEV_ASI, addr);
+        break;
+    }
+    return e ? fault(m, e, addr, true) : 0;
+}
+
+/* ---- The machine ---- */
+
+void sun4c_nvram_new(uint8_t nvram[2048], sun4c_model_t model, const uint8_t ether[6], uint32_t date,
+                     uint32_t serial)
+{
+    memset(nvram, 0, 2048);
+    mk48t02_sun_idprom(nvram, sun4c_model_info(model)->idprom_type, ether, date, serial);
+}
+
+bool sun4c_memory_sets(unsigned mb, uint8_t set_mb[4])
+{
+    memset(set_mb, 0, 4);
+    unsigned size = mb >= 32 ? 16 : 4, n = mb / size;
+    if (n == 0 || n > 4 || n * size != mb) {
+        return false;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        set_mb[i] = (uint8_t)size;
+    }
+    return true;
+}
+
+void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
+{
+    memset(m, 0, sizeof(*m));
+    m->cfg = *cfg;
+    m->info = sun4c_model_info(cfg->model);
+    m->clk_us = m->info->cpu_hz / 1000000;
+    const sparc_model_t cpu = { .nwindows = 7, .impl = 0, .ver = 0, .v8 = false };    /* the MB86901 */
+    const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
+    sparc_init(&m->cpu, &cpu, &bus);
+    /* the SCCs' PCLK: 4.9152 MHz (9600 baud x 16 at time constant 14) */
+    z8530_config_t scc = { .pclk = 4915200, .time_hz = m->info->cpu_hz, .ctx = m, .tx = scc0_tx, .irq = scc0_irq };
+    z8530_init(&m->scc[0], &scc);
+    scc.tx = scc1_tx;
+    scc.irq = scc1_irq;
+    z8530_init(&m->scc[1], &scc);
+    mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
+    sun4c_reset(m, SUN4C_RESET_POWER);
+}
+
+void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
+{
+    /* (logged: the first eight, then the 16th, 32nd, ...: a loop of them stays readable) */
+    uint64_t n = m->resets;
+    if (kind != SUN4C_RESET_POWER && (n <= 8 || !(n & (n - 1)))) {
+        char text[160];
+        snprintf(text, sizeof(text), "%s reset (the %llu%s): %s at %08X",
+                 kind == SUN4C_RESET_WATCHDOG ? "watchdog" : "software", (unsigned long long)n,
+                 n % 10 == 1 && n % 100 != 11 ? "st" : n % 10 == 2 && n % 100 != 12 ? "nd" :
+                 n % 10 == 3 && n % 100 != 13 ? "rd" : "th",
+                 kind == SUN4C_RESET_WATCHDOG ? "trap with traps disabled" : "the system enable register",
+                 (unsigned)m->cpu.pc);
+        if (kind == SUN4C_RESET_WATCHDOG) {
+            snprintf(text + strlen(text), sizeof(text) - strlen(text), ", trap type %02X", m->cpu.last_tt);
+        }
+        if (m->cfg.log) {
+            m->cfg.log(m->cfg.ctx, text);
+        }
+    }
+    m->sysen = 0;
+    m->mmu_gen++;
+    m->intreg = 0;
+    m->aux = 0x0F;
+    m->memerr = 0;
+    m->ser = kind == SUN4C_RESET_WATCHDOG ? SUN4C_SER_WATCHDOG : 0;
+    m->async_irq = false;
+    memset(m->irq, 0, sizeof(m->irq));
+    m->reset_pending = false;
+    z8530_reset(&m->scc[0], m->cpu.clk);
+    z8530_reset(&m->scc[1], m->cpu.clk);
+    for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
+        m->counter[i] = (sun4c_counter_t){ .base_clk = m->cpu.clk, .base_val = 1 };
+        counter_plan(m, &m->counter[i]);
+    }
+    plan_events(m);
+    sparc_reset(&m->cpu);
+    m->cpu.clk += 16;                                   /* (a reset takes time: never none) */
+    m->resets++;
+    update_irl(m);
+}
+
+void sun4c_run(sun4c_t *m, uint64_t until)
+{
+    while (m->cpu.clk < until) {
+        sparc_run(&m->cpu, until < m->next_event ? until : m->next_event);
+        if (m->cpu.error_mode) {
+            if (m->hold_error) {
+                return;
+            }
+            sun4c_reset(m, SUN4C_RESET_WATCHDOG);
+        } else if (m->reset_pending) {
+            sun4c_reset(m, SUN4C_RESET_SOFTWARE);
+        }
+        events(m);
+        if (m->stop) {
+            m->stop = false;
+            return;
+        }
+    }
+}
+
+int sun4c_peek_phys(const sun4c_t *m, uint32_t pa)
+{
+    bool hole;
+    const uint8_t *p = ram_at(m, pa, &hole);
+    return p ? *p : -1;
+}
+
+int sun4c_peek(const sun4c_t *m, uint32_t va, bool fetch)
+{
+    if (fetch && boot_state(m)) {
+        return m->cfg.prom[va & (m->info->prom_bytes - 1)];
+    }
+    sun4c_mmu_t *mmu = (sun4c_mmu_t *)&m->mmu;
+    const uint32_t *e = sun4c_mmu_pte(mmu, va);
+    if (!e || !(*e & SUN4C_PTE_V)) {
+        return -1;
+    }
+    uint32_t pa = (*e & SUN4C_PTE_PFN) << 12 | (va & 0xFFF);
+    switch (SUN4C_PTE_TYPE(*e)) {
+    case 0:
+        return sun4c_peek_phys(m, pa);
+    case 1:
+        return ((pa >> 24) & 15) == 6 ? m->cfg.prom[va & (m->info->prom_bytes - 1)] : -1;
+    default:
+        return -1;
+    }
+}

@@ -1,0 +1,127 @@
+#pragma once
+
+/*
+ * A SPARC integer unit, interpreted, platform independent: SPARC V7 (the
+ * SPARCstation 1's Fujitsu MB86901A) first, V8's additions as an option for
+ * later machines. Written from The SPARC Architecture Manual (Version 8,
+ * SPARC International; V7 is V8 without UMUL/SMUL/UDIV/SDIV, SWAP, STBAR
+ * and the ancillary state registers).
+ *
+ * It knows nothing of the machine around it: every access goes through the
+ * bus callbacks with its address space identifier (ASI), the interrupt
+ * request level comes in through sparc_set_irl(). A bus access that fails
+ * (the MMU's protection or a missing page, a bus error) makes the access's
+ * trap (instruction_access_exception or data_access_exception).
+ *
+ * Time is the CPU's clocks: each instruction its documented count, plus
+ * whatever the bus adds (sparc_t.clk, which the callbacks may advance for
+ * wait states).
+ */
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SPARC_MAX_WINDOWS   32
+
+/* Trap types (tt) */
+enum {
+    SPARC_TT_RESET = 0x00,
+    SPARC_TT_INSN_ACCESS = 0x01,        /* instruction_access_exception */
+    SPARC_TT_ILLEGAL = 0x02,
+    SPARC_TT_PRIVILEGED = 0x03,
+    SPARC_TT_FP_DISABLED = 0x04,
+    SPARC_TT_WINDOW_OVERFLOW = 0x05,
+    SPARC_TT_WINDOW_UNDERFLOW = 0x06,
+    SPARC_TT_ALIGN = 0x07,              /* mem_address_not_aligned */
+    SPARC_TT_FP_EXCEPTION = 0x08,
+    SPARC_TT_DATA_ACCESS = 0x09,        /* data_access_exception */
+    SPARC_TT_TAG_OVERFLOW = 0x0A,
+    SPARC_TT_INTERRUPT = 0x10,          /* + level 1-15 */
+    SPARC_TT_CP_DISABLED = 0x24,
+    SPARC_TT_DIV_ZERO = 0x2A,           /* (V8) */
+    SPARC_TT_TRAP = 0x80,               /* + Ticc's number */
+};
+
+/* The standard address spaces */
+enum {
+    SPARC_ASI_USER_INSN = 0x08,
+    SPARC_ASI_SUPER_INSN = 0x09,
+    SPARC_ASI_USER_DATA = 0x0A,
+    SPARC_ASI_SUPER_DATA = 0x0B,
+};
+
+/* The model: what differs between implementations */
+typedef struct {
+    int nwindows;                       /* register windows: the MB86901's 7 */
+    uint8_t impl, ver;                  /* PSR's implementation and version */
+    bool v8;                            /* V8's instructions */
+} sparc_model_t;
+
+/* The machine's side. Accesses are big-endian values of 1, 2 or 4 bytes
+ * (doublewords as two words, the even address first); a non-zero
+ * return from an access is a failure (its trap), nothing changed.
+ */
+typedef struct {
+    void *ctx;
+    int (*fetch)(void *ctx, int asi, uint32_t addr, uint32_t *insn);
+    int (*read)(void *ctx, int asi, uint32_t addr, int size, uint32_t *value);
+    int (*write)(void *ctx, int asi, uint32_t addr, int size, uint32_t value);
+    /* LDSTUB's read and write of 0xFF, one indivisible access (NULL: a read
+     * then a write)
+     */
+    int (*ldstub)(void *ctx, int asi, uint32_t addr, uint32_t *value);
+} sparc_bus_t;
+
+typedef struct sparc {
+    /* the current window's registers: r[0..31] through rp (rp[0] reads a
+       constant 0, writes to %g0 dropped) */
+    uint32_t *rp[32];
+    uint32_t pc, npc;
+    uint64_t clk;                       /* the CPU's clocks since the reset */
+    uint64_t until;                     /* sparc_run()'s end (sparc_end_run() makes it now) */
+
+    /* PSR, field by field */
+    uint8_t icc;                        /* N Z V C as bits 3-0 */
+    uint8_t s, ps, et, ef, ec, pil, cwp;
+    uint32_t wim, tbr, y;
+    uint8_t irl;                        /* the interrupt request level, 0-15 */
+
+    bool error_mode;                    /* a trap with traps disabled: stopped */
+    uint8_t last_tt;                    /* the last trap's type (error mode's too) */
+
+    uint32_t g[8];
+    uint32_t w[SPARC_MAX_WINDOWS * 16];
+    uint32_t zero;                      /* rp[0]'s */
+
+    sparc_model_t model;
+    sparc_bus_t bus;
+
+    uint64_t insns;                     /* instructions executed */
+    uint64_t traps;                     /* traps taken (error mode's included) */
+    /* A hook before each instruction (NULL: none): traces, breakpoints */
+    void (*hook)(struct sparc *s);
+} sparc_t;
+
+void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus);
+/* The reset trap: supervisor, traps disabled, PC 0 */
+void sparc_reset(sparc_t *s);
+/* Runs until clk reaches `until` (or error mode, or sparc_end_run()); returns
+ * the instructions run
+ */
+uint64_t sparc_run(sparc_t *s, uint64_t until);
+/* From a bus callback: sparc_run() returns after the instruction under way
+ * (a device whose next event came sooner)
+ */
+static inline void sparc_end_run(sparc_t *s) { s->until = 0; }
+/* One instruction (or the trap it, or an interrupt, makes) */
+void sparc_step(sparc_t *s);
+void sparc_set_irl(sparc_t *s, int level);
+
+uint32_t sparc_get_psr(const sparc_t *s);
+void sparc_set_psr(sparc_t *s, uint32_t psr);  /* (CWP's window registers follow) */
+static inline uint32_t sparc_reg(const sparc_t *s, int r) { return *s->rp[r & 31]; }
+void sparc_set_reg(sparc_t *s, int r, uint32_t v);
+
+/* An instruction as text (DOS DEBUG's terseness, the assembler's syntax):
+ * at pc (for branch targets), into buf; returns buf
+ */
+char *sparc_disasm(uint32_t insn, uint32_t pc, char *buf, int len);

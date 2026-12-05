@@ -50,7 +50,7 @@ static void validate(void)
     if (!ok) {
         settings.ram_mb = m[n - 1].mb;
     }
-    if (settings.fb > SBUSFB_BWTWO) {
+    if (settings.fb > SBUSFB_CGTHREE) {
         settings.fb = SBUSFB_BWTWO;
     }
 }

@@ -13,7 +13,7 @@
 
 static sun4c_t s_m;
 static uint8_t s_prom[128 * 1024];
-static uint8_t s_fb_ram[SBUSFB_RAM_BYTES];
+static uint8_t s_fb_ram[SBUSFB_RAM_BYTES(SBUSFB_CG3_VRAM, 1)];
 static uint8_t s_cache_ram[SUN4C_CACHE_RAM_BYTES];
 static int s_failed, s_checks;
 

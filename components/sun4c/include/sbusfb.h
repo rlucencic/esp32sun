@@ -2,25 +2,30 @@
 
 /*
  * An SBus framebuffer card: Sun's bwtwo (monochrome, 1152 x 900, one bit a
- * pixel), as the boot PROM, SunOS and NetBSD see one (docs/hardware.md):
+ * pixel) or cgthree (8 bits a pixel through a Brooktree Bt458), as the boot
+ * PROM, SunOS and NetBSD see them (docs/hardware.md):
  *
- *   0x000000  the FCode PROM (ours: tools/fcode/bwtwo.fth), bytes
+ *   0x000000  the FCode PROM (ours: tools/fcode/bwtwo.fth, cgthree.fth)
  *   0x400000  the registers (NetBSD's struct fbcontrol), 32 bytes repeated:
- *             +0x00 the DAC's four words (no DAC on a bwtwo: kept), +0x10
+ *             +0x00 the DAC's four words (the cgthree's Bt458: address,
+ *             colour map, control, overlay map; a word written is four
+ *             bytes to the DAC, the high one first; the bwtwo has none), +0x10
  *             control (7 interrupt enable, 6 video enable, 5 timing, 4
  *             cursor, 3-2 crystal, 1-0 divisor), +0x11 status (7 the
  *             interrupt, 6-4 the monitor's sense: 1152 x 900, 3-0 the ID:
- *             mono), +0x12/+0x13 the cursor's start and end, +0x14 12 bytes
- *             of video timing
- *   0x800000  the memory: 900 lines of 144 bytes (128 KB, repeated to
- *             0xBFFFFF; above it nothing: 0xFF)
+ *             mono, 1 colour), +0x12/+0x13 the cursor's start and end, +0x14
+ *             12 bytes of video timing
+ *   0x800000  the memory: 900 lines of 144 bytes (the bwtwo's 128 KB) or
+ *             1152 (the cgthree's 1 MB), repeated to 0xBFFFFF; above it
+ *             nothing (0xFF)
  *
  * The vertical retrace at 66 Hz interrupts while the control register's
  * interrupt enable is set (the status register's bit 7; clearing the
  * enable clears it): the card's SBus level 5, the CPU's level 7.
  *
- * Platform independent; the memory and the lines' keys are the host's
- * (SBUSFB_RAM_BYTES), so a board can keep them out of internal RAM.
+ * Platform independent; the memory, the lines' keys and the cgthree's
+ * palette are the host's (sbusfb_ram_bytes()), so a board can keep them out
+ * of internal RAM.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +33,7 @@
 typedef enum {
     SBUSFB_NONE,
     SBUSFB_BWTWO,
+    SBUSFB_CGTHREE,
 } sbusfb_type_t;
 
 #define SBUSFB_WIDTH        1152
@@ -35,8 +41,17 @@ typedef enum {
 #define SBUSFB_HZ           66
 #define SBUSFB_BW2_LINEBYTES    144
 #define SBUSFB_BW2_VRAM     0x20000u            /* 128 KB */
-/* The host's block: the memory, then a 16-bit key a line */
-#define SBUSFB_RAM_BYTES    (SBUSFB_BW2_VRAM + SBUSFB_HEIGHT * 2)
+#define SBUSFB_CG3_LINEBYTES    1152
+#define SBUSFB_CG3_VRAM     0x100000u           /* 1 MB */
+/* The host's block: the memory, a 16-bit key a line, (the cgthree's) the
+ * palette as RGB565 (256 x 2 bytes) and as the DAC's bytes (256 x 3)
+ */
+#define SBUSFB_RAM_BYTES(vram, cg)  ((vram) + SBUSFB_HEIGHT * 2 + ((cg) ? 256 * 5 : 0))
+static inline uint32_t sbusfb_ram_bytes(int type)
+{
+    return type == SBUSFB_CGTHREE ? SBUSFB_RAM_BYTES(SBUSFB_CG3_VRAM, 1) :
+           type == SBUSFB_BWTWO ? SBUSFB_RAM_BYTES(SBUSFB_BW2_VRAM, 0) : 0;
+}
 
 #define SBUSFB_REGS         0x400000u
 #define SBUSFB_VRAM         0x800000u
@@ -48,6 +63,7 @@ typedef enum {
 #define SBUSFB_STS_INTR     0x80
 #define SBUSFB_STS_1152X900 0x30
 #define SBUSFB_STS_MONO     0x02
+#define SBUSFB_STS_COLOR    0x01
 
 typedef struct {
     sbusfb_type_t type;
@@ -63,6 +79,12 @@ typedef struct {
     uint8_t *vram;                  /* the host's block ... */
     uint16_t *line_key;             /* ... and the lines' keys after the memory */
     uint32_t vram_mask;
+    uint16_t *pal565;               /* (the cgthree) the palette as drawn ... */
+    uint8_t *pal;                   /* ... and as written: R, G, B a colour */
+    uint8_t dac_addr, dac_rgb;      /* the Bt458's address register, the next colour byte (0-2) */
+    uint8_t dac_cmd, dac_mask;      /* its command register (6) and read mask (4) */
+    uint8_t dac_blink, dac_test;    /* (5, 7: kept) */
+    uint8_t omap[4][3];             /* the overlay colours (kept: the cgthree's overlay inputs are 0) */
     uint16_t epoch;                 /* moves on when every line changes (video on or off) */
     uint32_t version;               /* moves on with every write to the memory */
     uint8_t regs[32];
@@ -72,7 +94,7 @@ typedef struct {
 } sbusfb_t;
 
 /* A card of a type (SBUSFB_NONE: none), its memory and keys in `ram`
- * (SBUSFB_RAM_BYTES)
+ * (sbusfb_ram_bytes(type))
  */
 void sbusfb_init(sbusfb_t *fb, const sbusfb_config_t *cfg, uint8_t *ram);
 /* The SBus reset: video off, the interrupt off */
@@ -106,7 +128,8 @@ static inline uint8_t *sbusfb_vram_at(const sbusfb_t *fb, uint32_t offset)
  */
 static inline void sbusfb_vram_written(sbusfb_t *fb, uint32_t offset)
 {
-    uint32_t line = (offset & fb->vram_mask) / SBUSFB_BW2_LINEBYTES;
+    uint32_t o = offset & fb->vram_mask;
+    uint32_t line = fb->cfg.type == SBUSFB_CGTHREE ? o / SBUSFB_CG3_LINEBYTES : o / SBUSFB_BW2_LINEBYTES;
     fb->version++;
     if (line < SBUSFB_HEIGHT) {
         fb->line_key[line]++;
@@ -119,8 +142,10 @@ static inline bool sbusfb_video(const sbusfb_t *fb)
     return fb->cfg.type != SBUSFB_NONE && (fb->regs[0x10] & SBUSFB_CTL_VENAB);
 }
 
-/* Picture line y (SBUSFB_WIDTH pixels, RGB565): 1 black, 0 white, as Sun's
- * monochrome screens; black with the video off
+/* Picture line y (SBUSFB_WIDTH pixels, RGB565): the bwtwo's 1 black, 0
+ * white, as Sun's monochrome screens; the cgthree's bytes through the
+ * Bt458's read mask and palette (overlay colour 0 with the palette off);
+ * black with the video off
  */
 void sbusfb_render_line(const sbusfb_t *fb, int y, uint16_t *dst);
 /* A number that changes whenever the picture does */

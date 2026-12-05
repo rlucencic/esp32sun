@@ -18,7 +18,9 @@
  * frame, a bad descriptor handed back, a memory error); the bwtwo (its
  * FCode PROM's header and checksum, the registers, the vertical retrace's
  * interrupt and its enable, the memory's lines and their keys, the
- * picture's pixels), the Type 4 keyboard (the reset's answer with and
+ * picture's pixels), the cgthree (its FCode, the Bt458's colour map by
+ * words of four bytes and by bytes, its command register and read mask,
+ * the picture through them), the Type 4 keyboard (the reset's answer with and
  * without keys held, make, break and idle, the layout, the LEDs' byte, the
  * HID usages' stations) and the mouse (its packet: buttons, two pairs of
  * moves, the clamp, nothing when nothing changed).
@@ -1569,7 +1571,7 @@ static void fb_irq(void *ctx, bool on)
 
 static void fb_tests(void)
 {
-    static uint8_t ram[SBUSFB_RAM_BYTES];
+    static uint8_t ram[SBUSFB_RAM_BYTES(SBUSFB_BW2_VRAM, 0)];
     sbusfb_t fb;
     const sbusfb_config_t cfg = { .type = SBUSFB_BWTWO, .irq = fb_irq, .time_hz = 20000000 };
     sbusfb_init(&fb, &cfg, ram);
@@ -1623,6 +1625,55 @@ static void fb_tests(void)
           "fb: line 0's last byte (0xC0) at pixels 1144-1145");
     sbusfb_reset(&fb, at);
     check(!sbusfb_video(&fb) && sbusfb_next_event(&fb) == UINT64_MAX, "fb: the reset: video and the interrupt off");
+}
+
+/* ---- The cgthree: its Bt458, 8-bit lines ---- */
+
+static void cg3_tests(void)
+{
+    static uint8_t ram[SBUSFB_RAM_BYTES(SBUSFB_CG3_VRAM, 1)];
+    sbusfb_t fb;
+    const sbusfb_config_t cfg = { .type = SBUSFB_CGTHREE, .irq = fb_irq, .time_hz = 20000000 };
+    sbusfb_init(&fb, &cfg, ram);
+    uint64_t t = 0;
+    uint32_t len = sbusfb_read(&fb, 4, 4, t), sum = 0;
+    for (uint32_t i = 8; i < len; i++) {
+        sum += sbusfb_read(&fb, i, 1, t);
+    }
+    check(sbusfb_read(&fb, 0, 1, t) == 0xFD && len == fb.fcode_bytes && (sum & 0xFFFF) == sbusfb_read(&fb, 2, 2, t) &&
+          sbusfb_read(&fb, 10, 4, t) == 0x63677468, "cg3: its FCode (\"cgth...\"), the header's length and checksum");
+    check(sbusfb_read(&fb, SBUSFB_REGS + 0x11, 1, t) == 0x31, "cg3: status 1152 x 900, colour");
+    /* the DAC: a word is four bytes, the high one first: R0 G0 B0 R1, then G1 B1 R2 G2 */
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 4, 0, t);                          /* address 0 (four times) */
+    sbusfb_write(&fb, SBUSFB_REGS + 4, 4, 0xF80000FFu, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 4, 4, 0x00F80010u, t);
+    check(fb.pal[0] == 0xF8 && fb.pal[2] == 0x00 && fb.pal[3] == 0xFF && fb.pal[4] == 0x00 && fb.pal[5] == 0xF8 &&
+          fb.pal[6] == 0x00 && fb.pal[7] == 0x10 && fb.dac_addr == 2 && fb.dac_rgb == 2,
+          "cg3: colour map words: four components each, the address moving on after B");
+    check(fb.pal565[0] == 0xF800 && fb.pal565[1] == 0xF81F, "cg3: colours 0 and 1 as RGB565 (red, magenta)");
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 1, 2, t);                          /* a byte: one DAC write */
+    sbusfb_write(&fb, SBUSFB_REGS + 4, 1, 0x12, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 1, 2, t);
+    check(sbusfb_read(&fb, SBUSFB_REGS + 4, 1, t) == 0x12 && fb.dac_rgb == 1, "cg3: a byte written, read back");
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 1, 6, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 8, 1, 0x40, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 1, 4, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 8, 1, 0x01, t);
+    check(fb.dac_cmd == 0x40 && fb.dac_mask == 0x01, "cg3: the command register (6) and read mask (4) by the address");
+    /* the picture: bytes through the read mask and the palette */
+    sbusfb_write(&fb, SBUSFB_REGS + 0x10, 1, SBUSFB_CTL_VENAB, t);
+    uint32_t key = sbusfb_line_key(&fb, 2);
+    sbusfb_write(&fb, SBUSFB_VRAM + 2 * 1152 + 5, 1, 0x03, t);
+    check(sbusfb_line_key(&fb, 2) != key && sbusfb_line_key(&fb, 1) == sbusfb_line_key(&fb, 3), "cg3: line 2's key (1152 a line)");
+    uint16_t line[SBUSFB_WIDTH];
+    sbusfb_render_line(&fb, 2, line);
+    check(line[4] == 0xF800 && line[5] == 0xF81F, "cg3: index 3 through mask 1: colour 1; 0: colour 0");
+    key = sbusfb_line_key(&fb, 2);
+    sbusfb_write(&fb, SBUSFB_REGS + 0, 1, 6, t);
+    sbusfb_write(&fb, SBUSFB_REGS + 8, 1, 0x00, t);
+    sbusfb_render_line(&fb, 2, line);
+    check(sbusfb_line_key(&fb, 2) != key && line[5] == 0, "cg3: the palette off: overlay colour 0 (black), every line new");
+    check(sbusfb_read(&fb, SBUSFB_VRAM + 0x100000 + 2 * 1152 + 5, 1, t) == 0x03, "cg3: the memory repeated every 1 MB");
 }
 
 /* ---- The Type 4 keyboard and the mouse ---- */
@@ -1723,6 +1774,7 @@ int main(void)
     sunos_tests();
     lance_tests();
     fb_tests();
+    cg3_tests();
     kbd_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;

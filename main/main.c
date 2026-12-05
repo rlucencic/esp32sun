@@ -50,7 +50,8 @@ static const char *TAG = "main";
 
 static uint8_t *s_set[4];
 static uint8_t *s_cache_ram;            /* (PSRAM: the PROM's cache tests only) */
-static uint8_t *s_fb_ram;               /* the framebuffer's memory and its lines' keys (PSRAM) */
+static uint8_t *s_fb_ram;               /* the framebuffer's memory, keys and palette (PSRAM) */
+static uint32_t s_fb_ram_bytes;
 static sun4c_t *s_mach;
 static bool s_running;
 static uint32_t s_frame_rem;
@@ -65,7 +66,10 @@ static void reserve_memory(void)
         s_set[i] = heap_caps_malloc(4u << 20, MALLOC_CAP_SPIRAM);
     }
     s_cache_ram = heap_caps_calloc(1, SUN4C_CACHE_RAM_BYTES, MALLOC_CAP_SPIRAM);
-    s_fb_ram = heap_caps_calloc(1, SBUSFB_RAM_BYTES, MALLOC_CAP_SPIRAM);
+    /* (the chosen card's: the cgthree's 1 MB only if it's chosen; start() asks again on a change) */
+    s_fb_ram_bytes = sbusfb_ram_bytes(settings.fb == SBUSFB_CGTHREE ? SBUSFB_CGTHREE : SBUSFB_BWTWO);
+    s_fb_ram = heap_caps_calloc(1, s_fb_ram_bytes, MALLOC_CAP_SPIRAM);
+    s_fb_ram_bytes = s_fb_ram ? s_fb_ram_bytes : 0;
     s_mach = heap_caps_malloc(sizeof(*s_mach), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     bool internal = s_mach != NULL;
     if (!s_mach) {
@@ -722,6 +726,16 @@ static bool start(void)
         emu_set_message("No SPARCstation 1 boot PROM in the prom_ss1 partition: roms/README.md.");
         return false;
     }
+    if (sbusfb_ram_bytes(settings.fb) > s_fb_ram_bytes) {     /* (the cgthree chosen since power-on) */
+        heap_caps_free(s_fb_ram);
+        s_fb_ram_bytes = sbusfb_ram_bytes(settings.fb);
+        s_fb_ram = heap_caps_calloc(1, s_fb_ram_bytes, MALLOC_CAP_SPIRAM);
+        if (!s_fb_ram) {
+            s_fb_ram_bytes = 0;
+            emu_set_message("No room in PSRAM for the framebuffer's memory: choose another, or restart.");
+            return false;
+        }
+    }
     sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .cache_ram = s_cache_ram, .log = machine_log,
                            .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time,
                            .floppy_ejected = floppy_ejected, .fb_type = s_fb_ram ? settings.fb : SBUSFB_NONE,
@@ -823,12 +837,13 @@ static uint32_t line_key(int y)
 }
 
 /* ---- Setup screen choices: Model (the SPARCstation 1), Memory, the
- * framebuffer (none: a server, the console on ttya; the bwtwo, with the
- * keyboard and mouse) ---- */
+ * framebuffer (none: a server, the console on ttya; the bwtwo or the
+ * cgthree, with the keyboard and mouse) ---- */
 
 enum { CHOICE_MODEL, CHOICE_MEMORY, CHOICE_FB, CHOICES };
 
-static const char *const fb_names[] = { "None\nttya, no keyboard", "bwtwo\n1152 x 900 mono", "" };
+static const char *const fb_names[] = { "None\nttya, no keyboard", "bwtwo\n1152 x 900 mono",
+                                        "cgthree\n256 colours", "" };
 
 static int fb_get(void)
 {
@@ -837,7 +852,7 @@ static int fb_get(void)
 
 static void fb_set(int i)
 {
-    if (i >= SBUSFB_NONE && i <= SBUSFB_BWTWO) {
+    if (i >= SBUSFB_NONE && i <= SBUSFB_CGTHREE) {
         settings.fb = (uint8_t)i;
         settings_save();
     }
@@ -964,8 +979,10 @@ static void status(emu_json_t *j, int section)
         emu_json_row(j, "Screen", "No framebuffer (a server): the terminal on ttya, no keyboard or mouse");
     } else if (s_running) {
         const sun4c_t *mm = s_mach;
-        snprintf(text, sizeof(text), "bwtwo in SBus slot 3, 1152 x 900 mono, video %s; the screen shows %s "
-                 "<span class=\"dim\">(the keyboard types into it)</span>", sbusfb_video(&mm->fb) ? "on" : "off",
+        snprintf(text, sizeof(text), "%s in SBus slot 3, 1152 x 900 %s, video %s; the screen shows %s "
+                 "<span class=\"dim\">(the keyboard types into it)</span>",
+                 mm->fb.cfg.type == SBUSFB_CGTHREE ? "cgthree" : "bwtwo",
+                 mm->fb.cfg.type == SBUSFB_CGTHREE ? "in 256 colours" : "mono", sbusfb_video(&mm->fb) ? "on" : "off",
                  s_show_fb ? "the framebuffer" : "the terminal on ttya");
         emu_json_row(j, "Screen", text);
         static const char *const leds[] = { "Num Lock", "Compose", "Scroll Lock", "Caps Lock" };

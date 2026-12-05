@@ -29,12 +29,12 @@
  *                      addresses from /vmunix on SUN_SD0's root partition: sunos.h)
  *   SUN_SCREEN         a VT100 terminal on ttya (esp32emu's term), its screen printed
  *                      at the end (curses programs: suninstall)
- *   SUN_FB=bwtwo       a framebuffer in SBus slot 3, the Type 4 keyboard and the mouse
+ *   SUN_FB=bwtwo|cgthree  a framebuffer in SBus slot 3, the Type 4 keyboard and the mouse
  *                      plugged in: SUN_TYPE's and SUN_SCRIPT's text typed on the keyboard
  *                      (a US layout; \B is Stop-A), the script's waits and SUN_UNTIL
  *                      looking at the screen's text too (its last three lines with
  *                      text, read in the console's font: the PROM's and SunOS's)
- *   SUN_FBDUMP=<file>  the framebuffer's picture at the end (PBM)
+ *   SUN_FBDUMP=<file>  the framebuffer's picture at the end (PBM; the cgthree's PPM)
  *   SUN_MOUSE=<ms>:<dx>,<dy>,<buttons>[;...]   the mouse at those times (x right, y down;
  *                      buttons 1 left, 2 right, 4 middle)
  *   SUN_FBTEXT         the screen's text printed at the end
@@ -190,6 +190,14 @@ static int glyph_of(int cx, int cy)
     const uint8_t *vram = s_m.fb.vram;
     for (int r = 0; r < 22; r++) {
         int y = FB_TOP + cy * 22 + r, x = FB_LEFT + cx * 12;
+        if (s_m.fb.cfg.type == SBUSFB_CGTHREE) {        /* (ink: anything but the background, 0) */
+            uint16_t bits = 0;
+            for (int b = 0; b < 12; b++) {
+                bits |= vram[y * SBUSFB_CG3_LINEBYTES + x + b] ? (uint16_t)(0x8000 >> b) : 0;
+            }
+            rows[r] = bits;
+            continue;
+        }
         uint32_t w = (uint32_t)vram[y * 144 + x / 8] << 16 | (uint32_t)vram[y * 144 + x / 8 + 1] << 8 |
                      vram[y * 144 + x / 8 + 2];
         rows[r] = (uint16_t)(((w << (x % 8)) >> 8) & 0xFFF0);
@@ -269,8 +277,21 @@ static void fb_dump(const char *path)
         perror(path);
         return;
     }
-    fprintf(f, "P4\n%d %d\n", SBUSFB_WIDTH, SBUSFB_HEIGHT);
-    fwrite(s_m.fb.vram, 1, SBUSFB_BW2_LINEBYTES * SBUSFB_HEIGHT, f);
+    if (s_m.fb.cfg.type == SBUSFB_CGTHREE) {           /* the picture through the palette */
+        fprintf(f, "P6\n%d %d\n255\n", SBUSFB_WIDTH, SBUSFB_HEIGHT);
+        for (int y = 0; y < SBUSFB_HEIGHT; y++) {
+            uint16_t line[SBUSFB_WIDTH];
+            sbusfb_render_line(&s_m.fb, y, line);
+            for (int x = 0; x < SBUSFB_WIDTH; x++) {
+                uint8_t rgb[3] = { (uint8_t)((line[x] >> 11) << 3), (uint8_t)(((line[x] >> 5) & 63) << 2),
+                                   (uint8_t)((line[x] & 31) << 3) };
+                fwrite(rgb, 1, 3, f);
+            }
+        }
+    } else {
+        fprintf(f, "P4\n%d %d\n", SBUSFB_WIDTH, SBUSFB_HEIGHT);
+        fwrite(s_m.fb.vram, 1, SBUSFB_BW2_LINEBYTES * SBUSFB_HEIGHT, f);
+    }
     fclose(f);
 }
 
@@ -557,12 +578,12 @@ int main(int argc, char **argv)
     }
     cfg.floppy_ejected = floppy_ejected;
     if ((e = getenv("SUN_FB")) && *e) {
-        if (strcmp(e, "bwtwo")) {
-            fprintf(stderr, "SUN_FB: bwtwo or nothing\n");
+        if (strcmp(e, "bwtwo") && strcmp(e, "cgthree")) {
+            fprintf(stderr, "SUN_FB: bwtwo, cgthree or nothing\n");
             return 2;
         }
-        s_fb_ram = calloc(1, SBUSFB_RAM_BYTES);
-        cfg.fb_type = SBUSFB_BWTWO;
+        cfg.fb_type = strcmp(e, "bwtwo") ? SBUSFB_CGTHREE : SBUSFB_BWTWO;
+        s_fb_ram = calloc(1, sbusfb_ram_bytes(cfg.fb_type));
         cfg.fb_ram = s_fb_ram;
     }
     sun4c_init(&s_m, &cfg);

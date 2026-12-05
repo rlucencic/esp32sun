@@ -137,7 +137,7 @@ typedef struct {
     /* The floppy drive ejected its diskette (the software's eject): NULL none */
     void (*floppy_ejected)(void *ctx);
     /* A framebuffer card in SBus slot 3 (SBUSFB_NONE: none, the slot
-     * empty), its memory and keys the host's (SBUSFB_RAM_BYTES). With one,
+     * empty), its memory and keys the host's (sbusfb_ram_bytes()). With one,
      * the Type 4 keyboard and the mouse are plugged in too; without, the
      * machine is a server: the console on ttya, "No Keyboard"
      */

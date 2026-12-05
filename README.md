@@ -10,10 +10,10 @@
 ## Status
 
 The boot PROM 2.9 probes its devices, prints its banner and runs to its `ok` prompt on the serial
-port ttya (the board's log and console), at about 8-9% of a real SPARCstation 1's speed so far.
-SBus slot 0's DMA engine, SCSI controller and Ethernet controller answer, with no disks or network
-attached yet; no floppy images, framebuffer or keyboard either: the screen stays black.
-[TODO.md](TODO.md) has the details and what's next.
+port ttya, at about 17-20% of a real SPARCstation 1's speed so far. With no framebuffer yet, the
+screen is a terminal plugged into ttya (in Sun's console font, Gallant 12x22), and a keyboard types
+into it. SBus slot 0's DMA engine, SCSI controller and Ethernet controller answer, with no disks or
+network attached yet; no floppy images either. [TODO.md](TODO.md) has the details and what's next.
 
 ## Building
 

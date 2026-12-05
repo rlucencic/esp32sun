@@ -23,7 +23,9 @@ The documents' text extracts are in `~/Development/sun-dl/2026-12-04/docs/`;
 the NCR 53C90 and AMD Am7990 data sheets (PDFs and `pdftotext -layout`
 text) and NetBSD's esp/le/DMA drivers in `~/Development/sun-dl/2026-12-05/`.
 The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
-`~/Development/sun-dl/2026-12-04/` (not in git, never to be committed).
+`~/Development/sun-dl/2026-12-04/`, the older PROM 1.3 (a second test,
+from sunplayground.com's SS1 page) in `~/Development/sun-dl/2026-12-05/rom/`
+(not in git, never to be committed).
 
 ## Where it stands
 
@@ -33,7 +35,8 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 - **Machine** (`components/sun4c`):
   - memory, boot state, the MMU, control space, the counters and the
     interrupt register;
-  - two Z8530 SCCs (ttya, ttyb, keyboard, mouse lines);
+  - two Z8530 SCCs (ttya, ttyb, keyboard, mouse lines; the chip is
+    esp32emu's `components/z8530`, shared with esp32sgi);
   - the MK48T02 NVRAM and clock (a new NVRAM gets an ID PROM);
   - the auxiliary register;
   - translation caches;
@@ -49,11 +52,14 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
   the LANCE (internal loopback) and boots from the network: "Lost
   Carrier (transceiver cable problem?) / ARP/RARP send failed", retried
   for ever. A break on ttya (the host runner's `\B` in `SUN_TYPE`, the
-  board console's `B`) gives the monitor `>`; `n` gives `ok`.
-  `docs/hardware.md` has each chip, its sources and what the PROM asks of
-  it; `TODO.md` the exact ttya output.
-- **Speed:** about 8-9% of a real SS1 on the Tab5. On the PC about 20% of
-  a core.
+  board console's `B`, Pause on a keyboard) gives the monitor `>`; `n`
+  gives `ok`. `docs/hardware.md` has each chip, its sources and what the
+  PROM asks of it; `TODO.md` the exact ttya output.
+- **The screen:** a terminal on ttya (esp32emu's `components/term`), the
+  keyboard typing into it; checked on the Tab5 (2026-12-05).
+- **Speed:** 17-20% of a real SS1 on the Tab5 while booting (2.3-3.4
+  MIPS), 11% at the prompt. The CPU and `machine.c` must stay in internal
+  RAM (`linker.lf`; CLAUDE.md's lesson: 2% otherwise).
 
 ## Tests (run them after every change; all must pass)
 
@@ -84,11 +90,7 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 
 ## The next tasks, in order
 
-1. **Check SBus slot 0 on the Tab5** (built without warnings, not flashed
-   on 2026-12-05): the banner on ttya, the network boot's "Lost Carrier"
-   lines, the console's `B` then `T n` for `ok`. Say before flashing that
-   it restarts the board (and that the screen stays black).
-2. **SCSI disks (phase 5)**: SCSI targets on the 53C90's bus.
+1. **SCSI disks (phase 5)**: SCSI targets on the 53C90's bus.
    - What's missing in `ncr53c90.c`: a target answering the selection
      (the sequence steps of the select commands' tables, N90 pp. 45-46),
      the initiator commands (Transfer Information, Initiator Command
@@ -105,18 +107,18 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
    - The runtime's disk support is `disks_config_t` (see the SDL glue's
      `disks` with 0 drives now).
    - Then `boot disk`, `boot cdrom`, installing SunOS.
-3. **Speed on the Tab5.** Profile with
+2. **Speed on the Tab5.** Profile with
    `../esp32emu/tools/emu_console.py PORT profile build-tab5/esp32sun.elf`.
-   - The CPU is about 60% of core 1 (`sparc_step`, `bus_fetch`), the
-     PROM's SCC polling about 30%.
-   - Cheapest ideas first: the fetch fast path inside `sparc_step` with no
-     callback per instruction; the hot loop in IRAM; a dispatch table; the
-     SCC's status read without a sync when nothing is due.
+   - Done 2026-12-05 (TODO.md's "The Tab5 (2026-12-05)"): the fetch
+     through the code page's pointer, the flat window, the countdown
+     budget, the hot code in internal RAM.
+   - Next: the SCC's status read without a sync when nothing is due (the
+     PROM polls it at its prompts); profile again first.
    - Measure each change on the board (the runtime logs fps and % of 66 Hz
      every 5 s).
    - esp32ami's translating core (its `components/amiga/jit*.c`, TODO 19)
      is the model for a later SPARC-to-RISC-V translator.
-4. **Floppy images on the 82072** (READ ID, READ/WRITE DATA, FORMAT with a
+3. **Floppy images on the 82072** (READ ID, READ/WRITE DATA, FORMAT with a
    diskette: index pulses, sectors through the FIFO in non-DMA mode, the
    terminal count): SunOS 4.0.3C's floppies.
 
@@ -136,8 +138,7 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 - **Commits:** small logical commits on `main` with descriptive messages
   in the repos' style. Push only when the user asks.
 - **Flashing:** it restarts the Tab5 and ends the user's session: say so
-  before flashing. The screen stays black while the SS1 runs (no
-  framebuffer yet): say that too.
+  before flashing.
   - The Tab5's port: `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*`.
   - Start from the setup screen with the console's `t 1065 637`.
   - The board's console takes `t` for touches.

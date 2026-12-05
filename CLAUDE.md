@@ -34,8 +34,8 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   `roms/README.md`) to the `prom_ss1` partition; `app-flash` only the app.
   The Tab5 is shared with the other projects: after another one, a full
   `flash`. Flashing restarts the board and ends the user's session: say so
-  first. The screen is black while it runs (no framebuffer yet): say that
-  too.
+  first. The screen shows a terminal on ttya (no framebuffer yet): the
+  PROM's output there, a keyboard's keys into it.
 - The setup screen first: Start is `t 1065 637`. Rows: Model (SPARCstation
   1), Memory (8 or 16 MB: the PSRAM holds four 4 MB sets at most).
 - NVS namespace `sun`: `model`, `ram_mb`, `nvram` (the MK48T02's 2 KB; made
@@ -51,16 +51,24 @@ console's abort: the PROM's monitor; then `T n`, and a blank line before
 the first command, for `ok`). ttya's lines also go to the log (`ttya:`);
 `i` shows the PC, instructions and MIPS. With a new NVRAM the PROM sets
 diag-switch? and boots from the network after its banner, retrying for
-ever ("Lost Carrier", no network emulated): `B` stops it.
+ever ("Lost Carrier", no network emulated): `B` stops it. The board's NVS
+keeps the NVRAM, so diag-switch? stays true there (the PROM's longer
+diagnostic path every boot) until `setenv diag-switch? false` at `ok`.
+
+**The screen** is a terminal plugged into ttya (esp32emu's `term`: 80 x 34
+cells of Gallant 12 x 22, Sun's console font, centred in 1152 x 900; a
+VT100 subset), until a framebuffer exists. A Bluetooth or USB keyboard
+types into ttya as a US terminal would (`term_key()`: the cursor keys as
+escapes), Pause sends the break.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets in PSRAM, the machine in internal RAM), the PROM from its partition, the NVRAM in NVS, ttya to the log and the console, status |
+| `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets and the cache's tag and data RAMs in PSRAM, the machine's 72 KB in internal RAM), the PROM from its partition, the NVRAM in NVS, ttya to the screen's terminal, the log and the console, the keyboard into ttya, status |
 | `main/settings.c` | NVS `sun`: the model, the memory |
-| `components/sparc/` | The CPU: the SPARC integer unit (V7, V8's instructions an option), a disassembler; `test/`: assembled programs, a round trip through LLVM's assembler, a comparison with Unicorn (`make -C components/sparc/test test PYTHON=<python with unicorn>`) |
-| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA), `sun4c_mmu.h`, `z8530.c` (the SCCs), `mk48t02.c` (NVRAM, clock, ID PROM), `i82072.c` (the floppy controller), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller), `am7990.c` (the LANCE), `sun4c.c` (models, known PROMs); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device) |
+| `components/sparc/` | The CPU: the SPARC integer unit (V7, V8's instructions an option), a disassembler; `test/`: assembled programs, a round trip through LLVM's assembler, a comparison with Unicorn (`make -C components/sparc/test test PYTHON=~/.venvs/unicorn/bin/python`). Speed (below): the current window's registers flat in `r[32]`, the code page's host pointer (`bus.fetch_page`, dropped by `sparc_flush_fetch()`), a countdown budget (`sparc_clk()` is the time), `attn` for the rare checks. `linker.lf` puts it in internal RAM on the board |
+| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA; the cache's RAMs the user's: `cfg.cache_ram`, `SUN4C_CACHE_RAM_BYTES`; `linker.lf` puts it in internal RAM), `sun4c_mmu.h`, the SCCs through esp32emu's `z8530` (shared with esp32sgi), `mk48t02.c` (NVRAM, clock, ID PROM), `i82072.c` (the floppy controller), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller), `am7990.c` (the LANCE), `sun4c.c` (models, known PROMs); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device) |
 | `roms/` | The boot PROM (Sun's, not distributed) |
 | `docs/` | The plan, the hardware reference |
 
@@ -79,6 +87,19 @@ ever ("Lost Carrier", no network emulated): `B` stops it.
   it comes up seconds later (~4.5 s of the SS1's time) and drops the
   first line, even one typed 9 s after the `n`: type a blank line first
   (`SUN_TYPE='12500:\B;13000:n;21000:\r;22000:.version\r'`).
+- **On the Tab5 the emulated RAM evicts code running from PSRAM**: the
+  app runs from PSRAM through the caches (`CONFIG_SPIRAM_XIP_FROM_PSRAM`,
+  the L2 256 KB), and the SPARC's memory, also in PSRAM, streams through
+  the same L2. The merged build ran at 2% (0.18 MIPS) where the scratch
+  build with the same CPU ran at 18-20%: the same code, laid out
+  differently, lost its lines to the RAM's. `linker.lf` (`noflash`) puts
+  the CPU, `machine.c` and the Z8530 in internal RAM, and the cache's
+  80 KB of tag and data RAMs moved out of the machine's state so it still
+  fits there (72 KB): 17-20%, 2.3-3.4 MIPS. A slowdown no host build shows
+  and the same instruction counts: look at where the hot code lives.
+- **The P4 has no byte swap instruction**: `__builtin_bswap32` in the
+  fetch became a call to `__bswapsi2` in ROM (7.5% of core 1); four byte
+  loads and shifts are cheaper.
 - **The PROM's device tree answers hardware questions**: `cd /sbus/esp`
   and `.attributes` at `ok` gave the ESP's clock (25 MHz), which no
   document had (docs/hardware.md, [P29]). A device must answer the probe

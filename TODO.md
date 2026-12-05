@@ -7,21 +7,41 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. SBus slot 0 on the Tab5: built without warnings, not flashed yet
-   (2026-12-05). Check the banner on ttya, the network boot's "Lost
-   Carrier" lines, the console's `B` (a break: the PROM's monitor, then
-   `n` for `ok`), and the time to the banner (~9 s of the SS1's time; on
-   the board at 8-9% speed, minutes).
-2. SCSI disks (phase 5): targets on the 53C90's bus (raw images; the
+1. SCSI disks (phase 5): targets on the 53C90's bus (raw images; the
    selection answered, the initiator commands and the information
    phases, data through the S4-DMA's channel, the disk command set),
    then `boot disk` and SunOS 4.1.4's CD image. The PROM's boot already
    selects targets 3 and 1 (now they time out).
-3. Speed on the Tab5 (below): the interpreter's own cost first, then the
-   question of a translating core as esp32ami's 68EC020 got.
-4. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
+2. Speed on the Tab5 (below): the SCC's polling, then the question of a
+   translating core as esp32ami's 68EC020 got.
+3. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
    diskette: index pulses, sectors through the FIFO in non-DMA mode, the
    terminal count): SunOS 4.0.3C's floppies.
+4. Check a real keyboard on the Tab5's terminal (typed through the
+   console's `T` so far, which takes the same queue).
+
+## The Tab5 (2026-12-05): SBus, the terminal, the faster CPU
+
+Flashed and checked on the board: the PROM's SBus probe, its banner and
+the network boot's "Lost Carrier" lines on the screen's terminal (ttya,
+Gallant 12 x 22); the console's `B` gives the monitor's `>`, `n` then
+`ok`, `banner` answers. The banner 42.6 s after Start (with the NVRAM in
+NVS, diag-switch? true: the memory tests and the SCSI and LANCE probes
+first). **Speed: 17-20% of a real SPARCstation 1** while booting, 2.3-3.4
+million instructions a second (11-12% before the CPU's changes: the
+restricted prompt of the time 30.5 s after Start, 20.1 s with them). The
+CPU's changes, the instruction counts the same throughout (the host's
+PROM run: 173,395,012 to the network boot): the code page's host
+pointer instead of a callback a fetch (byte loads, not
+`__builtin_bswap32`, a ROM call on the P4), the current window's
+registers flat (a copy on SAVE/RESTORE/traps: 25.7 s against 26.1, the
+windows weren't the cost), a countdown budget for the slice and `attn`
+for the rare checks (interrupts, error mode, the slice's end: the big
+step), `step` inlined. Then the hot code in internal RAM (CLAUDE.md's
+lesson: without it 2%). At its prompts the PROM polls the SCC (~30% of
+core 1 on 2026-12-04's profile, below; at the prompt 11% speed against
+18-20% booting): the next cost to take, a status read with nothing due
+shouldn't sync. Not profiled again since the changes.
 
 ## The Tab5 (2026-12-04)
 

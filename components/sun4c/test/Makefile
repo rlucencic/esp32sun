@@ -4,16 +4,17 @@
 SPARC   := ../../sparc
 SUN4C   := ..
 Z8530   := ../../../../esp32emu/components/z8530
+SCSI    := ../../../../esp32emu/components/scsi
 BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include -I$(Z8530)/include
-SRCS    := machine_test.c $(wildcard $(SUN4C)/*.c) $(Z8530)/z8530.c $(SPARC)/sparc.c
-HDRS    := $(wildcard $(SUN4C)/include/*.h) $(Z8530)/include/z8530.h $(SPARC)/include/sparc.h
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include -I$(Z8530)/include -I$(SCSI)/include
+SRCS    := machine_test.c $(wildcard $(SUN4C)/*.c) $(Z8530)/z8530.c $(SCSI)/scsi.c $(SPARC)/sparc.c
+HDRS    := $(wildcard $(SUN4C)/include/*.h) $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(SPARC)/include/sparc.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/machine_test $(BUILD)/chips_test $(PROMS)
 
-CHIPS   := $(Z8530)/z8530.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(SUN4C)/s4dma.c $(SUN4C)/ncr53c90.c $(SUN4C)/am7990.c
+CHIPS   := $(Z8530)/z8530.c $(SCSI)/scsi.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(SUN4C)/s4dma.c $(SUN4C)/ncr53c90.c $(SUN4C)/am7990.c
 
 $(BUILD)/chips_test: chips_test.c $(CHIPS) $(HDRS)
 	@mkdir -p $(BUILD)

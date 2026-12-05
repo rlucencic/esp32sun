@@ -1,6 +1,11 @@
 # The machine's hot paths (the CPU's bus, control and physical space, the
-# events) in internal RAM, as the CPU's (components/sparc/linker.lf)
+# events) in internal RAM, as the CPU's (components/sparc/linker.lf); the
+# devices called a byte at a time too (the S4-DMA's packing, the ESP's
+# FIFO, the floppy controller's FIFO)
 [mapping:sun4c]
 archive: libsun4c.a
 entries:
     machine (noflash)
+    s4dma (noflash)
+    ncr53c90 (noflash)
+    i82072 (noflash)

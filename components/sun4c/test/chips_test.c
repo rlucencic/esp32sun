@@ -611,6 +611,274 @@ static void esp_tests(void)
     check(!s_esp_irq, "with the reset interrupt disabled: none");
 }
 
+/* ---- 53C90 with targets: the initiator's phases ---- */
+
+static uint8_t s_disk[64 * 512];            /* the target's image */
+static uint8_t s_host[8192];                /* "memory" the DMA port moves bytes to and from */
+static int s_host_at;                       /* the DMA's address in it */
+static bool s_dma_refuse;
+
+static bool disk_read(void *ctx, uint64_t off, void *buf, uint32_t n)
+{
+    (void)ctx;
+    memcpy(buf, s_disk + off, n);
+    return true;
+}
+
+static bool disk_write(void *ctx, uint64_t off, const void *buf, uint32_t n)
+{
+    (void)ctx;
+    memcpy(s_disk + off, buf, n);
+    return true;
+}
+
+static int host_to_memory(void *ctx, const uint8_t *b, int n)
+{
+    (void)ctx;
+    if (s_dma_refuse) {
+        return 0;
+    }
+    memcpy(s_host + s_host_at, b, (size_t)n);
+    s_host_at += n;
+    return n;
+}
+
+static int host_from_memory(void *ctx, uint8_t *b, int n)
+{
+    (void)ctx;
+    if (s_dma_refuse) {
+        return 0;
+    }
+    memcpy(b, s_host + s_host_at, (size_t)n);
+    s_host_at += n;
+    return n;
+}
+
+/* A DMA command with a count, the host's memory at `at` */
+static void dma_cmd(ncr53c90_t *c, uint8_t cmd, uint16_t count, int at)
+{
+    ew(c, 0, (uint8_t)count);
+    ew(c, 1, (uint8_t)(count >> 8));
+    s_host_at = at;
+    ew(c, 3, cmd);
+}
+
+/* Runs until INT/ (at most 100 ms), then reads status, step and interrupt */
+static uint8_t s_st, s_seq;
+
+static uint8_t wait_int(ncr53c90_t *c)
+{
+    uint64_t end = s_et + 2000000;
+    while (!s_esp_irq && s_et < end) {
+        uint64_t e = ncr53c90_next_event(c);
+        if (e > end) {
+            break;
+        }
+        esp_run(c, e);
+    }
+    if (!s_esp_irq) {
+        return 0xFF;
+    }
+    s_st = er(c, 4);
+    s_seq = er(c, 6);
+    return er(c, 5);
+}
+
+static void esp_target_tests(void)
+{
+    ncr53c90_t c;
+    const ncr53c90_config_t cfg = { .clock_hz = 25000000, .time_hz = 20000000, .irq = esp_irq,
+                                    .dma_to_memory = host_to_memory, .dma_from_memory = host_from_memory };
+    scsi_target_t t;
+    const scsi_drive_t drive = { .type = SCSI_DISK, .vendor = "QUANTUM", .product = "P105S 910-10-94x",
+                                 .revision = "A.1", .block = 512, .ansi = 1 };
+    const scsi_io_t io = { .read = disk_read, .write = disk_write };
+    for (int i = 0; i < (int)sizeof(s_disk); i++) {
+        s_disk[i] = (uint8_t)(i * 7 + (i >> 9));
+    }
+    scsi_attach(&t, &drive);
+    scsi_medium(&t, &io, sizeof(s_disk), false);
+    s_et = 0;
+    s_esp_irq = false;
+    ncr53c90_init(&c, &cfg);
+    ncr53c90_attach(&c, 3, &t);
+    ew(&c, 9, 5);
+    ew(&c, 5, 0x93);
+    ew(&c, 8, 0x07);
+
+    /* Select without ATN with DMA: TEST UNIT READY from memory; the
+       target's power-on UNIT ATTENTION: CHECK CONDITION */
+    memset(s_host, 0, sizeof(s_host));
+    ew(&c, 4, 3);
+    dma_cmd(&c, 0xC1, 6, 0);
+    uint64_t t0 = s_et;
+    esp_run(&c, t0 + 68 + 6 * 6);             /* arbitration 3.4 us, six bytes at 333 ns: not yet */
+    check(!s_esp_irq, "a selection: no interrupt before arbitration and the command bytes");
+    uint8_t i = wait_int(&c);
+    check(i == 0x18 && s_seq == 4 && (s_st & 7) == 3 && (s_st & 0x10),
+          "Select without ATN: bus service + function complete, step 4, status phase, count zero");
+    /* ICCS without DMA: status and message into the FIFO, ACK held */
+    ew(&c, 3, 0x11);
+    i = wait_int(&c);
+    check(i == 0x08 && (s_st & 7) == 7, "ICCS: function complete, the phase lines still message in (ACK held)");
+    check(er(&c, 7) == 2 && er(&c, 2) == 0x02 && er(&c, 2) == 0x00, "ICCS: CHECK CONDITION and COMMAND COMPLETE in the FIFO");
+    ew(&c, 3, 0x10);
+    check(wait_int(&c) == 0x40, "Transfer Information with ACK held: illegal");
+    ew(&c, 3, 0x12);
+    i = wait_int(&c);
+    check(i == 0x20 && (s_st & 7) == 0, "Message Accepted: the target lets go, disconnect, phase lines released");
+    ew(&c, 4, 3);
+    ew(&c, 2, 0x00);                          /* (a non-DMA selection: the CDB from the FIFO) */
+    ew(&c, 2, 0x00);
+    ew(&c, 2, 0x00);
+    ew(&c, 2, 0x00);
+    ew(&c, 2, 0x00);
+    ew(&c, 2, 0x00);
+    ew(&c, 3, 0x41);
+    i = wait_int(&c);
+    check(i == 0x18 && s_seq == 4 && er(&c, 7) == 0, "disconnected again: a selection from the FIFO works");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    check(er(&c, 2) == 0x00, "TEST UNIT READY: GOOD now (the attention reported once)");
+    er(&c, 2);
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* Select with ATN with DMA: IDENTIFY and READ(6) of blocks 2-3 */
+    const uint8_t sel_read[7] = { 0x80, 0x08, 0x00, 0x00, 0x02, 0x02, 0x00 };
+    memcpy(s_host, sel_read, 7);
+    dma_cmd(&c, 0xC2, 7, 0);
+    i = wait_int(&c);
+    check(i == 0x18 && s_seq == 4 && (s_st & 7) == 1 && !c.atn,
+          "Select with ATN: IDENTIFY (ATN dropped with it), the CDB, step 4, data in phase");
+    memset(s_host + 1024, 0, 2048);
+    s_dma_refuse = true;                      /* the DMA not enabled yet (NetBSD's order: the command, then EN_DMA) */
+    dma_cmd(&c, 0x90, 1024, 1024);
+    esp_run(&c, s_et + 200000);
+    check(!s_esp_irq && er(&c, 7) == 16, "DMA refused: the transfer waits, 16 bytes in the FIFO");
+    s_dma_refuse = false;
+    ncr53c90_dma_ready(&c, s_et);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 3 && (s_st & 0x10) && er(&c, 7) == 0,
+          "DMA Transfer Information: bus service, the status phase, count zero, the FIFO empty");
+    check(!memcmp(s_host + 1024, s_disk + 1024, 1024), "the blocks in memory");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    check(er(&c, 2) == 0x00 && er(&c, 2) == 0x00, "status GOOD, COMMAND COMPLETE");
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* INQUIRY for 36 bytes with a count of 64: the target's phase changes first */
+    const uint8_t inq[6] = { 0x12, 0x00, 0x00, 0x00, 0x24, 0x00 };
+    memcpy(s_host, inq, 6);
+    dma_cmd(&c, 0xC1, 6, 0);
+    wait_int(&c);
+    dma_cmd(&c, 0x90, 64, 512);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 3 && !(s_st & 0x10) && er(&c, 0) == 28 && er(&c, 1) == 0,
+          "a short data phase: bus service in the status phase, 28 left in the counter");
+    check(!memcmp(s_host + 512 + 8, "QUANTUM P105S 910-10-94xA.1 ", 28), "INQUIRY's strings");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    er(&c, 2);
+    er(&c, 2);
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* Status and message in a byte at a time with Transfer Information */
+    memcpy(s_host, (const uint8_t[]){ 0x00, 0, 0, 0, 0, 0 }, 6);
+    dma_cmd(&c, 0xC1, 6, 0);
+    wait_int(&c);
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 7 && er(&c, 7) == 1 && er(&c, 2) == 0,
+          "Transfer Information in the status phase: one byte, then the message in phase");
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x08 && (s_st & 7) == 7 && er(&c, 2) == 0, "... in message in: function complete, ACK held");
+    ew(&c, 3, 0x12);
+    check(wait_int(&c) == 0x20, "Message Accepted after COMMAND COMPLETE: disconnect");
+    /* the same with DMA: the counter says which message byte is the last */
+    memcpy(s_host, (const uint8_t[]){ 0x00, 0, 0, 0, 0, 0 }, 6);
+    dma_cmd(&c, 0xC1, 6, 0);
+    wait_int(&c);
+    s_host[100] = s_host[101] = 0xEE;
+    dma_cmd(&c, 0x90, 1, 100);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 7 && s_host[100] == 0x00, "DMA status byte: to memory, then message in");
+    dma_cmd(&c, 0x90, 1, 101);
+    i = wait_int(&c);
+    check(i == 0x08 && c.ack && s_host[101] == 0x00, "DMA message byte with a count of 1: the last, ACK held");
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* WRITE(6) of block 5 with DMA data out */
+    memcpy(s_host, (const uint8_t[]){ 0x0A, 0x00, 0x00, 0x05, 0x01, 0x00 }, 6);
+    for (int k = 0; k < 512; k++) {
+        s_host[2048 + k] = (uint8_t)(0xA5 ^ k);
+    }
+    dma_cmd(&c, 0xC1, 6, 0);
+    i = wait_int(&c);
+    check(i == 0x18 && (s_st & 7) == 0, "WRITE(6): the data out phase");
+    dma_cmd(&c, 0x90, 512, 2048);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 3 && !memcmp(s_disk + 5 * 512, s_host + 2048, 512),
+          "DMA data out: written, the status phase");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    check(er(&c, 2) == 0x00, "WRITE's status GOOD");
+    er(&c, 2);
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* A selection with more bytes than the CDB: step 3 (the phase changed early) */
+    memcpy(s_host, (const uint8_t[]){ 0x00, 0, 0, 0, 0, 0, 0xEE, 0xEE }, 8);
+    dma_cmd(&c, 0xC1, 8, 0);
+    i = wait_int(&c);
+    check(i == 0x18 && s_seq == 3 && (s_st & 7) == 3 && er(&c, 0) == 2,
+          "8 bytes for a 6-byte CDB: step 3, the status phase, 2 left");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    er(&c, 2);
+    er(&c, 2);
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* Select with ATN and Stop: one message byte, ATN stays */
+    memcpy(s_host, (const uint8_t[]){ 0xC0 }, 1);
+    dma_cmd(&c, 0xC3, 1, 0);
+    i = wait_int(&c);
+    check(i == 0x18 && s_seq == 1 && c.atn, "Select with ATN and Stop: step 1, ATN still on");
+    /* the CDB by non-DMA Transfer Information: READ(6) of one block, a byte per command in data in */
+    for (int k = 0; k < 6; k++) {
+        ew(&c, 2, (const uint8_t[]){ 0x08, 0, 0, 1, 1, 0 }[k]);
+    }
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 1 && er(&c, 7) == 0, "the CDB from the FIFO: the data in phase");
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 1 && er(&c, 7) == 1 && er(&c, 2) == s_disk[512],
+          "non-DMA data in: one byte into the FIFO a command");
+    /* the rest dropped by Transfer Pad */
+    dma_cmd(&c, 0x98, 511, 0);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 3 && er(&c, 7) == 0, "Transfer Pad: the rest received and dropped");
+    ew(&c, 3, 0x11);
+    wait_int(&c);
+    er(&c, 2);
+    er(&c, 2);
+    ew(&c, 3, 0x12);
+    wait_int(&c);
+
+    /* the SCSI bus reset: the target's UNIT ATTENTION again */
+    ew(&c, 3, 0x03);
+    wait_int(&c);
+    esp_run(&c, s_et + 1000);
+    er(&c, 5);
+    check(t.unit_attention && t.phase == SCSI_PHASE_FREE, "Reset SCSI Bus: the target reset (UNIT ATTENTION)");
+}
+
 /* ---- LANCE ---- */
 
 static uint8_t s_lmem[65536];           /* the LANCE's addresses 0-FFFF; 0x800000 up: no READY */
@@ -819,6 +1087,7 @@ int main(void)
     fdc_tests();
     dma_tests();
     esp_tests();
+    esp_target_tests();
     lance_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;

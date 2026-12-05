@@ -69,3 +69,65 @@ bool sun4c_prom_plausible(sun4c_model_t model, const uint8_t *image, size_t size
     bool unimp = (w >> 30) == 0 && ((w >> 22) & 7) == 0;
     return w != 0xFFFFFFFFu && !unimp;
 }
+
+/* The SCSI disks SunOS 4.1.4's /etc/format.dat (1.32 93/07/26) knows by
+ * Sun's names, the SPARCstation 1's era: its geometry (ncyl + acyl
+ * cylinders, nhead, nsect, rpm) gives the size and mode pages 3 and 4.
+ * INQUIRY's strings are those of drives Sun shipped under these names
+ * (the SPARCstation 1's own 104 MB disk a Quantum ProDrive 105S); format
+ * 4.1.4 doesn't match them (an unlabeled disk: "Specify disk type"), the
+ * PROM's probe-scsi and the kernel show them. Revisions: any.
+ */
+static const sun4c_disk_type_t s_disk_types[] = {
+    { "SUN0104", "104 MB", "QUANTUM", "P105S 910-10-94x", "A.1", 976, 6, 35, 3662 },
+    { "SUN0207", "207 MB", "MAXTOR", "LXT-213S SUN0207", "4.24", 1256, 9, 36, 3600 },
+    { "SUN0424", "424 MB", "SEAGATE", "ST1480 SUN0424", "8628", 1153, 9, 80, 4400 },
+    { "SUN1.0G", "1 GB", "SEAGATE", "ST41200N SUN1.0G", "8348", 1705, 15, 80, 3597 },
+};
+
+const sun4c_disk_type_t *sun4c_disk_types(int *n)
+{
+    *n = (int)(sizeof(s_disk_types) / sizeof(s_disk_types[0]));
+    return s_disk_types;
+}
+
+uint64_t sun4c_disk_type_bytes(const sun4c_disk_type_t *d)
+{
+    return (uint64_t)d->cylinders * d->heads * d->sectors * 512u;
+}
+
+void sun4c_disk_drive(uint64_t bytes, scsi_drive_t *drive)
+{
+    memset(drive, 0, sizeof(*drive));
+    drive->type = SCSI_DISK;
+    drive->block = 512;
+    drive->ansi = 1;                    /* CCS, as the drives of the time */
+    int n;
+    const sun4c_disk_type_t *t = sun4c_disk_types(&n);
+    for (int i = 0; i < n; i++) {
+        if (sun4c_disk_type_bytes(&t[i]) == bytes) {
+            drive->vendor = t[i].vendor;
+            drive->product = t[i].product;
+            drive->revision = t[i].revision;
+            drive->cylinders = t[i].cylinders;
+            drive->heads = t[i].heads;
+            drive->sectors = t[i].sectors;
+            drive->rpm = t[i].rpm;
+            return;
+        }
+    }
+    drive->vendor = "EMULATED";         /* any other size: the geometry worked out from it */
+    drive->product = "SCSI DISK";
+    drive->revision = "1.0";
+}
+
+void sun4c_cdrom_drive(scsi_drive_t *drive)
+{
+    memset(drive, 0, sizeof(*drive));
+    drive->type = SCSI_CDROM;
+    drive->vendor = "SONY";             /* the SunCD of 1990: Sony's CDU-8012, set to 512-byte blocks */
+    drive->product = "CD-ROM CDU-8012";
+    drive->revision = "3.1a";
+    drive->block = 512;
+    drive->ansi = 1;
+}

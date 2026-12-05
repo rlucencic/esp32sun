@@ -18,8 +18,8 @@
  * the auxiliary register (the LED, the floppy drive's select and terminal
  * count), the 82072 floppy controller (i82072.h; the drive without a
  * diskette so far), SBus slot 0 (s4dma.h: the S4-DMA's ID word and SCSI
- * DMA channel; ncr53c90.h: the ESP, no SCSI targets yet; am7990.h: the
- * LANCE, no network yet), DVMA in context 0. Every other device (SBus
+ * DMA channel; ncr53c90.h: the ESP, the host's SCSI targets on its bus;
+ * am7990.h: the LANCE, no network yet), DVMA in context 0. Every other device (SBus
  * slots 1-3 among them) is absent:
  * an access times out (as on a machine without it), once logged.
  *
@@ -35,6 +35,7 @@
 #include "i82072.h"
 #include "s4dma.h"
 #include "ncr53c90.h"
+#include "scsi.h"
 #include "am7990.h"
 
 typedef enum {
@@ -71,6 +72,27 @@ bool sun4c_prom_plausible(sun4c_model_t model, const uint8_t *image, size_t size
 
 uint32_t sun4c_crc32(const uint8_t *data, size_t size);
 
+/* ---- Drives ---- */
+
+/* A SCSI disk type SunOS's format.dat knows: its name there, INQUIRY's
+ * strings, the geometry (all the cylinders: ncyl + acyl)
+ */
+typedef struct {
+    const char *name;               /* "SUN0104" */
+    const char *label;              /* "104 MB" */
+    const char *vendor, *product, *revision;
+    uint16_t cylinders, heads, sectors, rpm;
+} sun4c_disk_type_t;
+
+const sun4c_disk_type_t *sun4c_disk_types(int *n);
+uint64_t sun4c_disk_type_bytes(const sun4c_disk_type_t *d);
+/* The disk drive an image of `bytes` makes: a known type's identity and
+ * geometry if it's one's size, else a plain disk
+ */
+void sun4c_disk_drive(uint64_t bytes, scsi_drive_t *drive);
+/* The CD-ROM drive (512-byte blocks, as Sun's were set) */
+void sun4c_cdrom_drive(scsi_drive_t *drive);
+
 /* ---- The machine ---- */
 
 #define SUN4C_RAM_BYTES     (64u << 20)     /* the four sets' windows, all full */
@@ -101,6 +123,10 @@ typedef struct {
      */
     uint8_t *nvram;
     int64_t (*time_now)(void *ctx);
+    /* The SCSI bus's targets by ID (the host's: esp32emu's scsi.h; NULL
+     * nobody). The SPARCstation 1's: sd0 at 3, sd1 at 1, the CD-ROM at 6
+     */
+    scsi_target_t *scsi[8];
     void *ctx;
 } sun4c_config_t;
 

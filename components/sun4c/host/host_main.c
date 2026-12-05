@@ -13,12 +13,18 @@
  *   SUN_IO=<lo>-<hi>   type 1 accesses between those addresses logged (hex, as 0xFxxxxxxx)
  *   SUN_TYPE=<ms>:<text>[;...]   typed into ttya at those times (\r Return, \n too;
  *                      \B a break: held 10 ms, the console's abort)
+ *   SUN_SD0=<image>    a SCSI disk at target 3 (sd0), read and written in place
+ *   SUN_SD1=<image>    ... at target 1 (sd1)
+ *   SUN_CD=<image>     the CD-ROM at target 6 (sr0), read only
  *
  * ttya's output goes to stdout as it's sent (the traces too).
  */
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "sun4c.h"
 
 static sun4c_t s_m;
@@ -74,6 +80,44 @@ static void parse_type(const char *spec)
         s_type[s_type_n++].ms = ms;
         spec = *p == ';' ? p + 1 : NULL;
     }
+}
+
+/* ---- SCSI drives: images read and written in place ---- */
+
+static scsi_target_t s_scsi[8];
+static int s_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+
+static bool image_read(void *ctx, uint64_t offset, void *buf, uint32_t bytes)
+{
+    return pread(*(int *)ctx, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool image_write(void *ctx, uint64_t offset, const void *buf, uint32_t bytes)
+{
+    return pwrite(*(int *)ctx, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool attach_drive(int id, const char *path, bool cdrom)
+{
+    int fd = open(path, cdrom ? O_RDONLY : O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        perror(path);
+        return false;
+    }
+    s_fd[id] = fd;
+    scsi_drive_t d;
+    if (cdrom) {
+        sun4c_cdrom_drive(&d);
+    } else {
+        sun4c_disk_drive((uint64_t)st.st_size, &d);
+    }
+    scsi_attach(&s_scsi[id], &d);
+    const scsi_io_t io = { .read = image_read, .write = image_write, .ctx = &s_fd[id] };
+    scsi_medium(&s_scsi[id], &io, (uint64_t)st.st_size, cdrom);
+    fprintf(stderr, "SCSI target %d: %s, %s %s, %llu bytes\n", id, path, d.vendor, d.product,
+            (unsigned long long)st.st_size);
+    return true;
 }
 
 /* The clock: 2026-12-04 00:00 UTC at power-on, then the machine's time (runs that match) */
@@ -180,6 +224,17 @@ int main(int argc, char **argv)
 
     sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = logger, .serial_tx = serial_tx,
                            .nvram = s_nvram, .time_now = host_time };
+    static const struct { const char *env; int id; bool cdrom; } drives[] = {
+        { "SUN_SD0", 3, false }, { "SUN_SD1", 1, false }, { "SUN_CD", 6, true },
+    };
+    for (size_t i = 0; i < sizeof(drives) / sizeof(drives[0]); i++) {
+        if ((e = getenv(drives[i].env)) && *e) {
+            if (!attach_drive(drives[i].id, e, drives[i].cdrom)) {
+                return 1;
+            }
+            cfg.scsi[drives[i].id] = &s_scsi[drives[i].id];
+        }
+    }
     /* a new NVRAM each run (an ID PROM for tests: 08:00:20:C0:FF:EE, serial 1) */
     sun4c_nvram_new(s_nvram, SUN4C_SS1, (const uint8_t[]){ 0x08, 0x00, 0x20, 0xC0, 0xFF, 0xEE }, 1796342400, 1);
     if (n != sun4c_model_info(SUN4C_SS1)->prom_bytes) {

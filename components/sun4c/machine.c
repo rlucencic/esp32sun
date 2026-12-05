@@ -430,6 +430,35 @@ static void esp_irq(void *ctx, bool on)
     s4dma_device_irq(&m->dma, on);
 }
 
+/* The ESP's DMA port to the S4-DMA's channel: bytes as long as it takes them */
+static int esp_dma_to_memory(void *ctx, const uint8_t *bytes, int n)
+{
+    sun4c_t *m = ctx;
+    int i = 0;
+    while (i < n && s4dma_to_memory(&m->dma, bytes[i])) {
+        i++;
+    }
+    return i;
+}
+
+static int esp_dma_from_memory(void *ctx, uint8_t *bytes, int n)
+{
+    sun4c_t *m = ctx;
+    int i = 0;
+    while (i < n && s4dma_from_memory(&m->dma, &bytes[i])) {
+        i++;
+    }
+    return i;
+}
+
+/* The channel takes requests again: the ESP's waiting transfer goes on */
+static void dma_ready(void *ctx)
+{
+    sun4c_t *m = ctx;
+    ncr53c90_dma_ready(&m->esp, sparc_clk(&m->cpu));
+    soon(m);
+}
+
 /* The LANCE's memory: its 24-bit addresses with the top byte 0xFF (S4-DMA
  * 4.0), DVMA a byte at a time
  */
@@ -987,13 +1016,18 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
     i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_present = fdc_drive };
     i82072_init(&m->fdc, &fdc);
-    const ncr53c90_config_t esp = { .clock_hz = SUN4C_ESP_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = esp_irq };
+    const ncr53c90_config_t esp = { .clock_hz = SUN4C_ESP_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = esp_irq,
+                                    .dma_to_memory = esp_dma_to_memory, .dma_from_memory = esp_dma_from_memory };
     ncr53c90_init(&m->esp, &esp);
+    for (int id = 0; id < 8; id++) {
+        ncr53c90_attach(&m->esp, id, cfg->scsi[id]);
+    }
     const am7990_config_t lance = { .time_hz = m->info->cpu_hz, .ctx = m, .dma_read = lance_dma_read,
                                     .dma_write = lance_dma_write, .dma_granted = dvma_enabled, .irq = lance_irq };
     am7990_init(&m->lance, &lance);
     const s4dma_config_t dma = { .ctx = m, .dvma_read = dvma_read, .dvma_write = dvma_write,
-                                 .dvma_enabled = dvma_enabled, .irq = dma_irq, .device_reset = dma_device_reset };
+                                 .dvma_enabled = dvma_enabled, .irq = dma_irq, .device_reset = dma_device_reset,
+                                 .device_ready = dma_ready };
     s4dma_init(&m->dma, &dma);
     sun4c_reset(m, SUN4C_RESET_POWER);
 }

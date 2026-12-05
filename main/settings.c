@@ -31,6 +31,7 @@ void settings_defaults(int model)
 {
     settings.model = (uint8_t)(model < SUN4C_MODELS ? model : SUN4C_SS1);
     settings.ram_mb = 16;
+    settings.fb = SBUSFB_BWTWO;
 }
 
 /* Settings that don't make a machine go back to its defaults */
@@ -49,6 +50,9 @@ static void validate(void)
     if (!ok) {
         settings.ram_mb = m[n - 1].mb;
     }
+    if (settings.fb > SBUSFB_BWTWO) {
+        settings.fb = SBUSFB_BWTWO;
+    }
 }
 
 void settings_load(void)
@@ -60,6 +64,7 @@ void settings_load(void)
     }
     nvs_get_u8(h, "model", &settings.model);
     nvs_get_u16(h, "ram_mb", &settings.ram_mb);
+    nvs_get_u8(h, "fb", &settings.fb);
     nvs_close(h);
     settings_t before = settings;
     validate();
@@ -78,6 +83,7 @@ void settings_save(void)
     }
     nvs_set_u8(h, "model", settings.model);
     nvs_set_u16(h, "ram_mb", settings.ram_mb);
+    nvs_set_u8(h, "fb", settings.fb);
     nvs_commit(h);
     nvs_close(h);
 }

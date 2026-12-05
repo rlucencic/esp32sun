@@ -7,6 +7,7 @@
 typedef struct {
     uint8_t model;          /* sun4c_model_t: the SPARCstation 1 */
     uint16_t ram_mb;        /* its memory */
+    uint8_t fb;             /* sbusfb_type_t in SBus slot 3: none (a server, ttya), the bwtwo */
 } settings_t;
 
 extern settings_t settings;

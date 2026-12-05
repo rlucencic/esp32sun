@@ -8,10 +8,12 @@
  * boot PROM from its flash partition, the NVRAM in NVS, ttya to the log and
  * the console, status.
  *
- * Where it stands (TODO.md): the PROM runs on ttya; no framebuffer yet, so
- * the screen shows a terminal on ttya (esp32emu's components/term: what a
- * real SPARCstation 1 without one would be talking to), the keyboard
- * typing into it. The drives (the SD card's sun/ folder): SCSI disks at
+ * Where it stands (TODO.md): a bwtwo in SBus slot 3 (the setup screen's
+ * Framebuffer row), the Type 4 keyboard and the mouse with it; the screen
+ * shows the framebuffer once its video is on (the PROM's console, SunOS's)
+ * and a terminal on ttya before or without one (esp32emu's components/term:
+ * what a real SPARCstation 1 without a framebuffer talks to), the keyboard
+ * typing into whichever it shows. The drives (the SD card's sun/ folder): SCSI disks at
  * targets 3 (sd0) and 1 (sd1), the CD-ROM at 6, the floppy; images read
  * and written in place through a window (diskcache.h) of whole sectors.
  */
@@ -48,6 +50,7 @@ static const char *TAG = "main";
 
 static uint8_t *s_set[4];
 static uint8_t *s_cache_ram;            /* (PSRAM: the PROM's cache tests only) */
+static uint8_t *s_fb_ram;               /* the framebuffer's memory and its lines' keys (PSRAM) */
 static sun4c_t *s_mach;
 static bool s_running;
 static uint32_t s_frame_rem;
@@ -62,6 +65,7 @@ static void reserve_memory(void)
         s_set[i] = heap_caps_malloc(4u << 20, MALLOC_CAP_SPIRAM);
     }
     s_cache_ram = heap_caps_calloc(1, SUN4C_CACHE_RAM_BYTES, MALLOC_CAP_SPIRAM);
+    s_fb_ram = heap_caps_calloc(1, SBUSFB_RAM_BYTES, MALLOC_CAP_SPIRAM);
     s_mach = heap_caps_malloc(sizeof(*s_mach), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     bool internal = s_mach != NULL;
     if (!s_mach) {
@@ -184,34 +188,106 @@ static void type_bytes(const uint8_t *bytes, int n)
     pthread_mutex_unlock(&s_type_mutex);
 }
 
-static void type_text(const char *text)
+static int s_break;                     /* the console's B, Pause: 2 asked, 1 held for a frame */
+
+/* ---- The keyboard and the mouse. With a framebuffer the Type 4 keyboard
+ * and the mouse are plugged in, and what's typed goes where the screen
+ * shows: the Type 4 once the framebuffer's video is on (the PROM's console
+ * there, then SunOS's), the terminal on ttya before (the PROM's
+ * diagnostics) or without a framebuffer. Pause is the abort either way:
+ * Stop-A on the Type 4, a break on ttya. Keys and the mouse reach the
+ * machine between frames (type_drain()), the keys as the keyboard's line
+ * takes them (1200 baud) ---- */
+
+static volatile bool s_show_fb;         /* the framebuffer's video came on since power-on */
+
+typedef struct {
+    uint8_t key;
+    bool down;
+} key_event_t;
+
+#define KEYQ    512
+static key_event_t s_keyq[KEYQ];
+static unsigned s_keyq_head, s_keyq_tail;
+static int s_mouse_dx, s_mouse_dy;
+static uint8_t s_mouse_buttons;
+static bool s_mouse_moved;
+
+/* (with s_type_mutex held) */
+static void key_queue(int key, bool down)
 {
-    for (; *text; text++) {
-        uint8_t c = *text == '\n' ? '\r' : (uint8_t)*text;
-        type_bytes(&c, 1);
+    if (key && s_keyq_head - s_keyq_tail < KEYQ) {
+        s_keyq[s_keyq_head++ % KEYQ] = (key_event_t){ (uint8_t)key, down };
     }
 }
 
-static int s_break;                     /* the console's B, Pause: 2 asked, 1 held for a frame */
+static void stop_a(void)
+{
+    key_queue(SUNKBD_L1, true);
+    key_queue(SUNKBD_A, true);
+    key_queue(SUNKBD_A, false);
+    key_queue(SUNKBD_L1, false);
+}
 
-/* The keyboard (Bluetooth, USB, the Tab5's): keys as the terminal on ttya
- * sends them (term_key(): a US layout); Pause/Break a break on the line
- * (the PROM's abort, as Stop-A)
+/* The console's B, Pause: the abort where the keyboard types */
+static void abort_key(void)
+{
+    pthread_mutex_lock(&s_type_mutex);
+    if (s_show_fb) {
+        stop_a();
+    } else {
+        s_break = 2;
+    }
+    pthread_mutex_unlock(&s_type_mutex);
+}
+
+/* The console's T: on the Type 4 (a US layout) or into ttya */
+static void type_text(const char *text)
+{
+    if (!s_show_fb) {
+        for (; *text; text++) {
+            uint8_t c = *text == '\n' ? '\r' : (uint8_t)*text;
+            type_bytes(&c, 1);
+        }
+        return;
+    }
+    pthread_mutex_lock(&s_type_mutex);
+    for (; *text; text++) {
+        bool shift;
+        int key = sunkbd_from_ascii(*text, &shift);
+        if (key && shift) {
+            key_queue(SUNKBD_SHIFT_L, true);
+        }
+        key_queue(key, true);
+        key_queue(key, false);
+        if (key && shift) {
+            key_queue(SUNKBD_SHIFT_L, false);
+        }
+    }
+    pthread_mutex_unlock(&s_type_mutex);
+}
+
+/* The keyboard (Bluetooth, USB, the Tab5's): on the Type 4 by position, or
+ * as the terminal on ttya sends keys (term_key(): a US layout)
  */
 static uint8_t s_mods;
 
 static void hid_key(uint8_t usage, bool pressed)
 {
-    if (usage >= 0xE0 && usage <= 0xE7) {
-        s_mods = (uint8_t)(pressed ? s_mods | (1u << (usage - 0xE0)) : s_mods & ~(1u << (usage - 0xE0)));
-        return;
-    }
     if (usage == 0x48) {
         if (pressed) {
-            pthread_mutex_lock(&s_type_mutex);
-            s_break = 2;
-            pthread_mutex_unlock(&s_type_mutex);
+            abort_key();
         }
+        return;
+    }
+    if (s_show_fb) {
+        pthread_mutex_lock(&s_type_mutex);
+        key_queue(sunkbd_from_hid(usage), pressed);
+        pthread_mutex_unlock(&s_type_mutex);
+        return;
+    }
+    if (usage >= 0xE0 && usage <= 0xE7) {
+        s_mods = (uint8_t)(pressed ? s_mods | (1u << (usage - 0xE0)) : s_mods & ~(1u << (usage - 0xE0)));
         return;
     }
     uint8_t out[4];
@@ -219,6 +295,19 @@ static void hid_key(uint8_t usage, bool pressed)
     if (n) {
         type_bytes(out, n);
     }
+}
+
+/* The mouse (Bluetooth, USB) and the touch screen as a touchpad: the Sun
+ * mouse's counts a pixel each
+ */
+static void hid_mouse(int dx, int dy, uint8_t buttons)
+{
+    pthread_mutex_lock(&s_type_mutex);
+    s_mouse_dx += dx;
+    s_mouse_dy += dy;
+    s_mouse_buttons = buttons;
+    s_mouse_moved = true;
+    pthread_mutex_unlock(&s_type_mutex);
 }
 
 static void type_drain(void)
@@ -232,17 +321,27 @@ static void type_drain(void)
            sun4c_serial_input(s_mach, SUN4C_TTYA, (uint8_t)s_type_buf[s_type_tail % sizeof(s_type_buf)])) {
         s_type_tail++;
     }
+    const z8530_channel_t *kc = &s_mach->scc[0].ch[Z8530_A];
+    while (s_keyq_tail != s_keyq_head && kc->rx_head - kc->rx_tail < 32) {
+        key_event_t e = s_keyq[s_keyq_tail++ % KEYQ];
+        sun4c_key(s_mach, e.key, e.down);
+    }
+    if (s_mouse_moved) {
+        sun4c_mouse(s_mach, s_mouse_dx, s_mouse_dy, s_mouse_buttons);
+        s_mouse_dx = s_mouse_dy = 0;
+        s_mouse_moved = false;
+    }
     pthread_mutex_unlock(&s_type_mutex);
 }
 
 static bool typing(void)
 {
     pthread_mutex_lock(&s_type_mutex);
-    bool busy = s_type_head != s_type_tail;
+    bool busy = s_type_head != s_type_tail || s_keyq_head != s_keyq_tail;
     pthread_mutex_unlock(&s_type_mutex);
     if (!busy && s_running) {
-        const z8530_channel_t *c = &s_mach->scc[1].ch[Z8530_A];
-        busy = c->rx_head != c->rx_tail || c->rx_n > 0;
+        const z8530_channel_t *c = &s_mach->scc[1].ch[Z8530_A], *k = &s_mach->scc[0].ch[Z8530_A];
+        busy = c->rx_head != c->rx_tail || c->rx_n > 0 || k->rx_head != k->rx_tail;
     }
     return busy;
 }
@@ -625,7 +724,8 @@ static bool start(void)
     }
     sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .cache_ram = s_cache_ram, .log = machine_log,
                            .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time,
-                           .floppy_ejected = floppy_ejected };
+                           .floppy_ejected = floppy_ejected, .fb_type = s_fb_ram ? settings.fb : SBUSFB_NONE,
+                           .fb_ram = s_fb_ram };
     for (int d = 0; d < 3 && s_scsi; d++) {
         cfg.scsi[s_target_id[d]] = &s_scsi[d];
     }
@@ -645,6 +745,11 @@ static bool start(void)
     }
     nvram_load();
     term_init(&s_term, 1152, 900, 0xC618, 0x0000);
+    pthread_mutex_lock(&s_type_mutex);
+    s_show_fb = false;
+    s_keyq_head = s_keyq_tail = 0;
+    s_mouse_moved = false;
+    pthread_mutex_unlock(&s_type_mutex);
     sun4c_init(s_mach, &cfg);
     if (s_drive[DRIVE_FD].fd >= 0) {
         sun4c_floppy_insert(s_mach, &s_drive[DRIVE_FD].diskette);
@@ -673,6 +778,9 @@ static void run_frame(void)
     s_frame_rem = (hz + s_frame_rem) % 66;
     type_drain();
     sun4c_run(s_mach, sparc_clk(&s_mach->cpu) + clocks);
+    if (!s_show_fb && sbusfb_video(&s_mach->fb)) {
+        s_show_fb = true;                       /* (the PROM's console on the framebuffer: the screen and the keys follow) */
+    }
     static int frames;
     if (++frames >= 66) {                       /* (a second: written sectors to the card) */
         frames = 0;
@@ -681,8 +789,9 @@ static void run_frame(void)
     }
 }
 
-/* The SPARCstation 1's usual screen, 1152 x 900: the terminal on ttya (no
- * framebuffer yet), its 80 x 34 cells where the Sun console's text would be
+/* The SPARCstation 1's usual screen, 1152 x 900: the framebuffer once its
+ * video is on, else the terminal on ttya (its 80 x 34 cells where the Sun
+ * console's text would be)
  */
 static void screen_mode(emu_screen_t *mode)
 {
@@ -693,17 +802,46 @@ static void screen_mode(emu_screen_t *mode)
 
 static uint32_t screen_signature(void)
 {
-    return term_signature(&s_term);
+    return s_show_fb ? sbusfb_signature(&s_mach->fb) ^ 0x80000000u : term_signature(&s_term);
 }
 
 static void render_line(int y, uint16_t *dst)
 {
-    term_render_line(&s_term, y, dst);
+    if (s_show_fb) {
+        sbusfb_render_line(&s_mach->fb, y, dst);
+    } else {
+        term_render_line(&s_term, y, dst);
+    }
 }
 
-/* ---- Setup screen choices: Model (the SPARCstation 1), Memory ---- */
+/* The framebuffer's lines' keys (each moves on with its line's writes), or
+ * the terminal's version for every line
+ */
+static uint32_t line_key(int y)
+{
+    return s_show_fb ? sbusfb_line_key(&s_mach->fb, y) ^ 0x80000000u : term_signature(&s_term);
+}
 
-enum { CHOICE_MODEL, CHOICE_MEMORY, CHOICES };
+/* ---- Setup screen choices: Model (the SPARCstation 1), Memory, the
+ * framebuffer (none: a server, the console on ttya; the bwtwo, with the
+ * keyboard and mouse) ---- */
+
+enum { CHOICE_MODEL, CHOICE_MEMORY, CHOICE_FB, CHOICES };
+
+static const char *const fb_names[] = { "None\nttya, no keyboard", "bwtwo\n1152 x 900 mono", "" };
+
+static int fb_get(void)
+{
+    return settings.fb;
+}
+
+static void fb_set(int i)
+{
+    if (i >= SBUSFB_NONE && i <= SBUSFB_BWTWO) {
+        settings.fb = (uint8_t)i;
+        settings_save();
+    }
+}
 
 static const char *const model_names[] = { "SPARCstation 1", "" };
 static const char *const default_names[] = { "-", "" };
@@ -762,6 +900,7 @@ static const char *const *choice_names(int i)
 static const emu_choice_t choices[CHOICES] = {
     { "Model", model_names, model_get, model_set, false },
     { "Memory", default_names, memory_get, memory_set, false },
+    { "Framebuffer", fb_names, fb_get, fb_set, false },
 };
 
 /* ---- Status ---- */
@@ -818,10 +957,32 @@ static void status(emu_json_t *j, int section)
     }
     const sun4c_model_info_t *m = sun4c_model_info(settings.model);
     char text[320];
-    snprintf(text, sizeof(text), "%s (%s, sun4c): a %s, %u MB; boot PROM %s <span class=\"dim\">(no "
-             "framebuffer yet: TODO.md)</span>", m->name, m->sun_name, m->cpu, (unsigned)settings.ram_mb,
-             s_prom_known ? s_prom_known->version : "not known");
+    snprintf(text, sizeof(text), "%s (%s, sun4c): a %s, %u MB; boot PROM %s", m->name, m->sun_name, m->cpu,
+             (unsigned)settings.ram_mb, s_prom_known ? s_prom_known->version : "not known");
     emu_json_row(j, "System", text);
+    if (settings.fb == SBUSFB_NONE) {
+        emu_json_row(j, "Screen", "No framebuffer (a server): the terminal on ttya, no keyboard or mouse");
+    } else if (s_running) {
+        const sun4c_t *mm = s_mach;
+        snprintf(text, sizeof(text), "bwtwo in SBus slot 3, 1152 x 900 mono, video %s; the screen shows %s "
+                 "<span class=\"dim\">(the keyboard types into it)</span>", sbusfb_video(&mm->fb) ? "on" : "off",
+                 s_show_fb ? "the framebuffer" : "the terminal on ttya");
+        emu_json_row(j, "Screen", text);
+        static const char *const leds[] = { "Num Lock", "Compose", "Scroll Lock", "Caps Lock" };
+        char lit[64] = "";
+        for (int i = 0; i < 4; i++) {
+            if (mm->kbd.leds & (1u << i)) {
+                snprintf(lit + strlen(lit), sizeof(lit) - strlen(lit), "%s%s", lit[0] ? ", " : "", leds[i]);
+            }
+        }
+        snprintf(text, sizeof(text), "Type 4 (US), %s; LEDs: %s; %u bytes from the machine "
+                 "<span class=\"dim\">(Pause: Stop-A)</span>",
+                 mm->kbd.commands ? "in use" : "not reset yet", lit[0] ? lit : "none", (unsigned)mm->kbd.commands);
+        emu_json_row(j, "Keyboard", text);
+        snprintf(text, sizeof(text), "Mouse Systems, 3 buttons: %s, %u packets sent",
+                 (mm->scc[0].ch[Z8530_B].wr[3] & 1) ? "listened to" : "nobody listening", (unsigned)mm->mouse.packets);
+        emu_json_row(j, "Mouse", text);
+    }
     if (s_running) {
         const sparc_t *c = &s_mach->cpu;
         snprintf(text, sizeof(text), "PC %08X, PSR %08X, %s; %u.%02u million instructions a second, %llu resets",
@@ -844,17 +1005,31 @@ static void console_info(char *buf, size_t len)
              (unsigned)(s_mips_x100 % 100));
 }
 
-/*   T <text>   typed into ttya (\n Return)
+/*   T <text>   typed where the screen shows (\n Return): the Type 4, or ttya
  *   Y          what ttya printed last (up to 4 KB)
- *   B          a break on ttya: the console's abort (Stop-A), to the PROM's monitor
+ *   B          the abort, to the PROM's monitor: Stop-A on the Type 4, or a break on ttya
+ *   M dx dy [b] the mouse moved (x right, y down) with its buttons (1 left, 2 right, 4 middle)
+ *   K <hex> 0|1 a key by its HID usage, pressed or released
  */
 static bool console_command(const char *line)
 {
     if (!strcmp(line, "B")) {
-        pthread_mutex_lock(&s_type_mutex);
-        s_break = 2;
-        pthread_mutex_unlock(&s_type_mutex);
+        abort_key();
         return true;
+    }
+    if (line[0] == 'M' && (line[1] == ' ' || !line[1])) {
+        int dx = 0, dy = 0, buttons = 0;
+        if (sscanf(line + 1, "%d %d %d", &dx, &dy, &buttons) >= 2) {
+            hid_mouse(dx, dy, (uint8_t)buttons);
+            return true;
+        }
+    }
+    if (line[0] == 'K' && line[1] == ' ') {
+        unsigned usage, down;
+        if (sscanf(line + 2, "%x %u", &usage, &down) == 2) {
+            hid_key((uint8_t)usage, down != 0);
+            return true;
+        }
     }
     if (line[0] == 'T') {
         static char text[256];
@@ -899,7 +1074,10 @@ static const emu_machine_t machine = {
     .screen_mode = screen_mode,
     .screen_signature = screen_signature,
     .render_line = render_line,
+    .line_key = line_key,
     .hid_key = hid_key,
+    .hid_mouse = hid_mouse,
+    .touchpad = hid_mouse,
     .choices = choices,
     .choice_count = CHOICES,
     .choice_names = choice_names,

@@ -11,20 +11,29 @@
  * Where it stands (TODO.md): the PROM runs on ttya; no framebuffer yet, so
  * the screen shows a terminal on ttya (esp32emu's components/term: what a
  * real SPARCstation 1 without one would be talking to), the keyboard
- * typing into it.
+ * typing into it. The drives (the SD card's sun/ folder): SCSI disks at
+ * targets 3 (sd0) and 1 (sd1), the CD-ROM at 6, the floppy; images read
+ * and written in place through a window (diskcache.h) of whole sectors.
  */
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "nvs.h"
 #include "emu/console.h"
+#include "emu/disks.h"
 #include "emu/emu.h"
+#include "emu/json.h"
+#include "diskcache.h"
 #include "settings.h"
 #include "sun4c.h"
 #include "term.h"
@@ -41,9 +50,12 @@ static sun4c_t *s_mach;
 static bool s_running;
 static uint32_t s_frame_rem;
 
+static void drives_reserve(void);
+
 static void reserve_memory(void)
 {
     settings_load();
+    drives_reserve();
     for (int i = 0; i < 4; i++) {
         s_set[i] = heap_caps_malloc(4u << 20, MALLOC_CAP_SPIRAM);
     }
@@ -233,6 +245,289 @@ static bool typing(void)
     return busy;
 }
 
+/* ---- The drives: SCSI disks at targets 3 (sd0) and 1 (sd1), the CD-ROM
+ * at 6, the floppy; images in the SD card's sun/ folder, read and written
+ * in place (pread/pwrite past stdio) through a 64 KB window each, its
+ * sectors written from a buffer aligned to the cache line (esp32ami's
+ * lesson), flushed every second and when the image goes ---- */
+
+enum { DRIVE_SD0, DRIVE_SD1, DRIVE_CD, DRIVE_FD, DRIVES };
+static const int s_target_id[3] = { 3, 1, 6 };
+
+typedef struct {
+    char path[300];
+    int fd;
+    bool read_only;
+    uint64_t bytes;
+    diskcache_t cache;
+    uint8_t *window;                    /* DISKCACHE_BYTES, PSRAM, aligned */
+    i82072_diskette_t diskette;         /* (the floppy) */
+    uint32_t reads, writes;             /* (the floppy's sectors) */
+} drive_t;
+
+static drive_t s_drive[DRIVES];
+static scsi_target_t *s_scsi;           /* the three targets (PSRAM) */
+
+static void drives_reserve(void)
+{
+    s_scsi = heap_caps_calloc(3, sizeof(scsi_target_t), MALLOC_CAP_SPIRAM);
+    for (int d = 0; d < DRIVES; d++) {
+        s_drive[d].fd = -1;
+        if (d != DRIVE_FD) {
+            s_drive[d].window = heap_caps_aligned_alloc(64, DISKCACHE_BYTES, MALLOC_CAP_SPIRAM);
+        }
+    }
+    if (s_scsi) {
+        scsi_drive_t cd;
+        sun4c_cdrom_drive(&cd);
+        scsi_attach(&s_scsi[DRIVE_CD], &cd);    /* the CD-ROM drive, empty */
+    }
+}
+
+static bool image_read(void *ctx, uint64_t offset, void *buf, uint32_t bytes)
+{
+    const drive_t *d = ctx;
+    return pread(d->fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool image_write(void *ctx, uint64_t offset, const void *buf, uint32_t bytes)
+{
+    const drive_t *d = ctx;
+    return pwrite(d->fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool floppy_read(void *ctx, uint32_t offset, uint8_t *buf, uint32_t bytes)
+{
+    drive_t *d = ctx;
+    d->reads++;
+    return image_read(ctx, offset, buf, bytes);
+}
+
+static bool floppy_write(void *ctx, uint32_t offset, const uint8_t *buf, uint32_t bytes)
+{
+    drive_t *d = ctx;
+    d->writes++;
+    return image_write(ctx, offset, buf, bytes);
+}
+
+static bool diskette_size(uint64_t bytes)
+{
+    i82072_diskette_t g;
+    return i82072_diskette_geometry((uint32_t)bytes, &g) && bytes < UINT32_MAX;
+}
+
+static void drive_close(int drive)
+{
+    drive_t *d = &s_drive[drive];
+    if (d->fd >= 0) {
+        if (drive != DRIVE_FD) {
+            diskcache_flush(&d->cache);
+        }
+        close(d->fd);
+    }
+    d->fd = -1;
+    d->path[0] = 0;
+    d->bytes = 0;
+}
+
+static void drive_eject(int drive)
+{
+    if (drive < 0 || drive >= DRIVES) {
+        return;
+    }
+    if (drive == DRIVE_FD) {
+        if (s_running) {
+            sun4c_floppy_insert(s_mach, NULL);
+        }
+    } else if (s_scsi && drive == DRIVE_CD) {
+        scsi_medium(&s_scsi[drive], NULL, 0, true);
+    } else if (s_scsi) {
+        scsi_init(&s_scsi[drive]);              /* the disk's gone from the bus */
+    }
+    drive_close(drive);
+}
+
+static bool drive_insert(int drive, const char *path)
+{
+    if (drive < 0 || drive >= DRIVES || !s_scsi) {
+        return false;
+    }
+    drive_eject(drive);
+    drive_t *d = &s_drive[drive];
+    bool ro = drive == DRIVE_CD;
+    int fd = ro ? -1 : open(path, O_RDWR);
+    if (fd < 0) {
+        fd = open(path, O_RDONLY);
+        ro = true;
+    }
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 512) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+    if ((drive == DRIVE_FD) != diskette_size((uint64_t)st.st_size)) {
+        close(fd);                              /* (diskettes in the floppy drive, the rest on SCSI) */
+        return false;
+    }
+    d->fd = fd;
+    d->read_only = ro;
+    d->bytes = (uint64_t)st.st_size;
+    snprintf(d->path, sizeof(d->path), "%s", path);
+    if (drive == DRIVE_FD) {
+        i82072_diskette_geometry((uint32_t)d->bytes, &d->diskette);
+        d->diskette.read = floppy_read;
+        d->diskette.write = floppy_write;
+        d->diskette.ctx = d;
+        d->diskette.write_protected = ro;
+        if (s_running) {
+            sun4c_floppy_insert(s_mach, &d->diskette);
+        }
+        return true;
+    }
+    const scsi_io_t raw = { .read = image_read, .write = image_write, .ctx = d };
+    diskcache_init(&d->cache, &raw, d->window, d->bytes);
+    const scsi_io_t io = diskcache_io(&d->cache);
+    if (drive != DRIVE_CD) {
+        scsi_drive_t disk;
+        sun4c_disk_drive(d->bytes, &disk);
+        scsi_attach(&s_scsi[drive], &disk);
+    }
+    scsi_medium(&s_scsi[drive], &io, d->bytes, ro);
+    ESP_LOGI(TAG, "drive %d: %s, %llu bytes%s", drive, path, (unsigned long long)d->bytes, ro ? " (read only)" : "");
+    return true;
+}
+
+static const char *drive_path(int drive)
+{
+    return drive >= 0 && drive < DRIVES && s_drive[drive].fd >= 0 ? s_drive[drive].path : NULL;
+}
+
+static bool drive_write_protected(int drive)
+{
+    return drive >= 0 && drive < DRIVES && s_drive[drive].read_only;
+}
+
+/* A blank disk: zeros at its start and end (an unlabeled disk; format
+ * labels it), the middle left to grow as it's written (esp32mac's way)
+ */
+static bool drive_create(const char *path, uint32_t bytes)
+{
+    static uint8_t zeros[4096];
+    if (bytes == 0 || (bytes & 511)) {
+        return false;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return false;
+    }
+    const uint32_t ends = 64 * 1024;
+    bool ok = true;
+    for (uint32_t done = 0; done < bytes && ok;) {
+        if (done == ends && bytes > 2 * ends) {
+            done = bytes - ends;
+            ok = fseek(f, (long)done, SEEK_SET) == 0;
+            continue;
+        }
+        uint32_t n = bytes - done < sizeof(zeros) ? bytes - done : (uint32_t)sizeof(zeros);
+        ok = fwrite(zeros, 1, n, f) == n;
+        done += n;
+    }
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        remove(path);
+    }
+    return ok;
+}
+
+static bool has_extension(const char *name, const char *ext)
+{
+    size_t n = strlen(name), e = strlen(ext);
+    return n > e && strcasecmp(name + n - e, ext) == 0;
+}
+
+/* Which images a drive takes: diskettes (by size) the floppy, CD images
+ * (.iso, or a non-diskette .img: Sun's CDs are often kept so) the CD-ROM
+ */
+static bool drive_accepts(int drive, const char *name)
+{
+    char path[300];
+    struct stat st;
+    disks_path(path, sizeof(path), name);
+    bool diskette = stat(path, &st) == 0 && diskette_size((uint64_t)st.st_size);
+    bool iso = has_extension(name, ".iso") || has_extension(name, ".cdr");
+    switch (drive) {
+    case DRIVE_FD: return diskette;
+    case DRIVE_CD: return !diskette;
+    default: return !diskette && !iso;
+    }
+}
+
+static bool drive_takes_blank(int drive)
+{
+    return drive != DRIVE_CD;
+}
+
+static uint32_t drive_default_size(int drive)
+{
+    return drive == DRIVE_FD ? 1474560u : 425041920u;
+}
+
+/* The disks' window to the image, now and then (the emulation's task) */
+static void drives_flush(void)
+{
+    for (int d = 0; d < DRIVE_FD; d++) {
+        if (s_drive[d].fd >= 0 && diskcache_dirty(&s_drive[d].cache)) {
+            diskcache_flush(&s_drive[d].cache);
+        }
+    }
+}
+
+static void floppy_ejected(void *ctx)
+{
+    (void)ctx;
+    drive_close(DRIVE_FD);
+    disks_ejected(DRIVE_FD);
+}
+
+static const char *const s_extensions[] = { ".img", ".iso", ".cdr", ".dsk", ".hd", NULL };
+static const char *const s_drive_names[] = { "sd0 (SCSI 3)", "sd1 (SCSI 1)", "CD-ROM (SCSI 6)", "Floppy" };
+/* format.dat's disks (SUN0424 the first that holds the 4.1.4 CD's miniroot
+ * in its swap partition) and a 1.44 MB diskette
+ */
+static const disks_size_t s_sizes[] = {
+    { 425041920u, "SUN0424 424 MB" },
+    { 104939520u, "SUN0104 104 MB" },
+    { 208355328u, "SUN0207 207 MB" },
+    { 1047552000u, "SUN1.0G 1 GB" },
+    { 1474560u, "1.44 MB diskette" },
+};
+
+static const disks_config_t s_disks = {
+    .folder = "sun",
+    .extensions = s_extensions,
+    .description = "Disk images (.IMG, .ISO): SCSI disks, CD-ROMs, 1.44 MB diskettes",
+    .title = "Drives",
+    .button = "Drives",
+    .nvs_namespace = "sundisks",
+    .drives = DRIVES,
+    .drive_names = s_drive_names,
+    .new_prefix = "BLANK",
+    .new_extension = ".img",
+    .sizes = s_sizes,
+    .size_count = sizeof(s_sizes) / sizeof(s_sizes[0]),
+    .max_upload = 2000ull * 1024 * 1024,
+    .insert = drive_insert,
+    .eject = drive_eject,
+    .path = drive_path,
+    .write_protected = drive_write_protected,
+    .create = drive_create,
+    .accepts = drive_accepts,
+    .takes_blank = drive_takes_blank,
+    .default_size = drive_default_size,
+};
+
 /* ---- The machine ---- */
 
 static void machine_log(void *ctx, const char *text)
@@ -258,7 +553,11 @@ static bool start(void)
         return false;
     }
     sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .cache_ram = s_cache_ram, .log = machine_log,
-                           .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time };
+                           .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time,
+                           .floppy_ejected = floppy_ejected };
+    for (int d = 0; d < 3 && s_scsi; d++) {
+        cfg.scsi[s_target_id[d]] = &s_scsi[d];
+    }
     if (!sun4c_memory_sets(settings.ram_mb, cfg.set_mb)) {
         emu_set_message("No such memory on this model.");
         return false;
@@ -276,6 +575,9 @@ static bool start(void)
     nvram_load();
     term_init(&s_term, 1152, 900, 0xC618, 0x0000);
     sun4c_init(s_mach, &cfg);
+    if (s_drive[DRIVE_FD].fd >= 0) {
+        sun4c_floppy_insert(s_mach, &s_drive[DRIVE_FD].diskette);
+    }
     s_frame_rem = 0;
     s_running = true;
     ESP_LOGI(TAG, "%s, %u MB", m->name, (unsigned)settings.ram_mb);
@@ -300,6 +602,11 @@ static void run_frame(void)
     s_frame_rem = (hz + s_frame_rem) % 66;
     type_drain();
     sun4c_run(s_mach, sparc_clk(&s_mach->cpu) + clocks);
+    static int frames;
+    if (++frames >= 66) {                       /* (a second: written sectors to the card) */
+        frames = 0;
+        drives_flush();
+    }
 }
 
 /* The SPARCstation 1's usual screen, 1152 x 900: the terminal on ttya (no
@@ -400,15 +707,42 @@ static void every_second(void)
     nvram_save();
 }
 
+static void drives_status(emu_json_t *j)
+{
+    for (int d = 0; d < DRIVES; d++) {
+        const drive_t *dr = &s_drive[d];
+        const char *name = disks_name(d);
+        char detail[96] = "";
+        unsigned long reads = dr->reads, writes = dr->writes;
+        if (d != DRIVE_FD && s_scsi) {
+            const scsi_target_t *t = &s_scsi[d];
+            reads = t->reads;
+            writes = t->writes;
+            if (dr->fd >= 0) {
+                snprintf(detail, sizeof(detail), "%s %s, %llu MB", t->drive.vendor ? t->drive.vendor : "",
+                         t->drive.product ? t->drive.product : "", (unsigned long long)(dr->bytes >> 20));
+            }
+        } else if (dr->fd >= 0) {
+            snprintf(detail, sizeof(detail), "%u x %u x %u at %u kbit/s", dr->diskette.cylinders,
+                     dr->diskette.heads, dr->diskette.sectors, dr->diskette.kbps);
+        }
+        emu_json_drive(j, s_drive_names[d], name, dr->read_only, false, reads, writes, detail[0] ? detail : NULL);
+    }
+}
+
 static void status(emu_json_t *j, int section)
 {
+    if (section == EMU_STATUS_DRIVES) {
+        drives_status(j);
+        return;
+    }
     if (section != EMU_STATUS_ROWS) {
         return;
     }
     const sun4c_model_info_t *m = sun4c_model_info(settings.model);
     char text[320];
-    snprintf(text, sizeof(text), "%s (%s, sun4c): a %s, %u MB; boot PROM %s <span class=\"dim\">(no floppy, "
-             "disks or framebuffer yet: TODO.md)</span>", m->name, m->sun_name, m->cpu, (unsigned)settings.ram_mb,
+    snprintf(text, sizeof(text), "%s (%s, sun4c): a %s, %u MB; boot PROM %s <span class=\"dim\">(no "
+             "framebuffer yet: TODO.md)</span>", m->name, m->sun_name, m->cpu, (unsigned)settings.ram_mb,
              s_prom_known ? s_prom_known->version : "not known");
     emu_json_row(j, "System", text);
     if (s_running) {
@@ -486,6 +820,7 @@ static const emu_machine_t machine = {
     .choices = choices,
     .choice_count = CHOICES,
     .choice_names = choice_names,
+    .disks = &s_disks,
     .status = status,
     .console_info = console_info,
     .console_command = console_command,

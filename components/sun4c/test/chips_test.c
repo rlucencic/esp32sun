@@ -6,14 +6,26 @@
  * PROM's checksum) and the 82072 (the main status register through a
  * command's phases, DUMPREG's defaults, CONFIGURE, SPECIFY's step rate in a
  * RECALIBRATE, SENSE INTERRUPT's invalid answer and the seek's end, a
- * missing drive's 256 pulses, SEEK, the software reset).
+ * missing drive's 256 pulses, SEEK, the software reset) and SBus slot 0's
+ * three: the S4-DMA (the CSR's ID and reset, the interrupt's enable,
+ * packing to memory and unpacking from it, the address counter's 24 bits,
+ * a memory error, the byte counter), the 53C90 (its reset values, the
+ * FIFO, Reset Chip's hold, a selection's timeout with its interrupt and
+ * status, illegal commands, stacked interrupts, the SCSI bus reset, the
+ * 53C90's missing configuration register 2) and the LANCE (its reset,
+ * CSR1-3 only while stopped, the initialization block by DMA, a frame
+ * sent with no carrier, internal loopback with the CRC, BSWP, a missed
+ * frame, a bad descriptor handed back, a memory error).
  *
  *   build/chips_test
  */
 #include <stdio.h>
 #include <string.h>
+#include "am7990.h"
 #include "i82072.h"
 #include "mk48t02.h"
+#include "ncr53c90.h"
+#include "s4dma.h"
 #include "z8530.h"
 
 static int s_checks, s_failed;
@@ -327,11 +339,487 @@ static void fdc_tests(void)
     check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[4] == 0xC2, "after it: CONFIGURE's defaults, SPECIFY kept");
 }
 
+/* ---- S4-DMA ---- */
+
+static uint8_t s_mem[65536];            /* DVMA's memory: VA 0xFFED0000 up (and 0xFFFF0000 up the same); elsewhere a memory error */
+static int s_dvma_writes[5];            /* by size */
+static bool s_dma_irq, s_dev_reset, s_granted = true;
+static int s_ready;
+
+static int dvma_read(void *ctx, uint32_t va, uint32_t *w)
+{
+    (void)ctx;
+    if (((va >> 16) != 0xFFED && (va >> 16) != 0xFFFF) || (va & 3)) {
+        return 1;
+    }
+    const uint8_t *p = s_mem + (va & 0xFFFF);
+    *w = (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+    return 0;
+}
+
+static int dvma_write(void *ctx, uint32_t va, int size, uint32_t v)
+{
+    (void)ctx;
+    if ((va >> 16) != 0xFFED && (va >> 16) != 0xFFFF) {
+        return 1;
+    }
+    s_dvma_writes[size]++;
+    for (int i = 0; i < size; i++) {
+        s_mem[(va + (uint32_t)i) & 0xFFFF] = (uint8_t)(v >> (8 * (size - 1 - i)));
+    }
+    return 0;
+}
+
+static bool dvma_granted(void *ctx)
+{
+    (void)ctx;
+    return s_granted;
+}
+
+static void dma_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_dma_irq = on;
+}
+
+static void dma_dev_reset(void *ctx, bool on)
+{
+    (void)ctx;
+    s_dev_reset = on;
+}
+
+static void dma_ready(void *ctx)
+{
+    (void)ctx;
+    s_ready++;
+}
+
+static void dma_tests(void)
+{
+    s4dma_t d;
+    const s4dma_config_t cfg = { .dvma_read = dvma_read, .dvma_write = dvma_write, .dvma_enabled = dvma_granted,
+                                 .irq = dma_irq, .device_reset = dma_dev_reset, .device_ready = dma_ready };
+    s4dma_init(&d, &cfg);
+    check(s4dma_read(&d, 0) == 0x80000080 && s_dev_reset, "CSR at power-on: ID 1000, RESET (the ESP held)");
+    s4dma_write(&d, 0, 0);
+    check(s4dma_read(&d, 0) == 0x80000000 && !s_dev_reset, "RESET cleared: the device released");
+    s4dma_write(&d, 0, 0x00040000 | S4DMA_INT_EN);
+    check(s4dma_read(&d, 0) == (0x80000000 | S4DMA_INT_EN), "reserved bits read 0");
+    s4dma_write(&d, 0, 0);
+    s4dma_device_irq(&d, true);
+    check((s4dma_read(&d, 0) & S4DMA_INT_PEND) && !s_dma_irq, "the device's interrupt: INT_PEND, no sb_irq without INT_EN");
+    s4dma_write(&d, 0, S4DMA_INT_EN);
+    check(s_dma_irq, "INT_EN: sb_irq");
+    s4dma_device_irq(&d, false);
+    check(!(s4dma_read(&d, 0) & S4DMA_INT_PEND) && !s_dma_irq, "the device's line low: INT_PEND and sb_irq gone");
+    s4dma_write(&d, 0, S4DMA_RESET | S4DMA_INT_EN | S4DMA_EN_DMA | S4DMA_WRITE);
+    check(s4dma_read(&d, 0) == 0x80000080 && s_dev_reset, "RESET written: the other bits 0, RESET stays");
+    /* to memory from 0xFFED1001: three bytes alone, then four packed into a word */
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA);
+    s4dma_write(&d, 1, 0xFFED1001);
+    memset(s_mem, 0, sizeof(s_mem));
+    memset(s_dvma_writes, 0, sizeof(s_dvma_writes));
+    for (int i = 0; i < 3; i++) {
+        s4dma_to_memory(&d, (uint8_t)(0xA1 + i));
+    }
+    check(s_dvma_writes[1] == 3 && s_mem[0x1001] == 0xA1 && s_mem[0x1003] == 0xA3 && s4dma_read(&d, 1) == 0xFFED1004,
+          "a leading fragment: byte writes until aligned");
+    s4dma_to_memory(&d, 0xB0);
+    s4dma_to_memory(&d, 0xB1);
+    check(((s4dma_read(&d, 0) & S4DMA_PACK_CNT) >> 2) == 2 && ((s4dma_read(&d, 0) & S4DMA_BYTE_ADDR) >> 11) == 2 &&
+          s_mem[0x1004] == 0, "two bytes packed: PACK_CNT 2, BYTE_ADDR 2, nothing written");
+    s4dma_to_memory(&d, 0xB2);
+    s4dma_to_memory(&d, 0xB3);
+    check(s_dvma_writes[4] == 1 && !memcmp(s_mem + 0x1004, "\xB0\xB1\xB2\xB3", 4) && s4dma_read(&d, 1) == 0xFFED1008,
+          "the fourth: one word write, in order");
+    s4dma_to_memory(&d, 0xC0);
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_DRAIN);
+    check(s_mem[0x1008] == 0xC0 && s4dma_read(&d, 1) == 0xFFED1009 && !(s4dma_read(&d, 0) & (S4DMA_PACK_CNT | S4DMA_DRAIN)),
+          "DRAIN: the fragment to memory, the address past it, DRAIN clears itself");
+    /* from memory: word reads, unpacked in order */
+    s4dma_write(&d, 0, S4DMA_EN_DMA);
+    s4dma_write(&d, 1, 0xFFED2002);
+    memcpy(s_mem + 0x2000, "\x10\x11\x12\x13\x14\x15\x16\x17", 8);
+    uint8_t b[4] = { 0 };
+    s4dma_from_memory(&d, &b[0]);
+    check(b[0] == 0x12 && ((s4dma_read(&d, 0) & S4DMA_PACK_CNT) >> 2) == 1 && s4dma_read(&d, 1) == 0xFFED2006,
+          "from memory at 2: a word read, its third byte, one left, the counter on by 4");
+    s4dma_from_memory(&d, &b[1]);
+    s4dma_from_memory(&d, &b[2]);
+    check(b[1] == 0x13 && b[2] == 0x14, "the next word as the first runs out");
+    check(!s4dma_to_memory(&d, 0), "the wrong direction refused");
+    s_granted = false;
+    check(!s4dma_from_memory(&d, &b[3]), "DVMA not granted: the request waits");
+    s_granted = true;
+    s4dma_write(&d, 0, 0);
+    check(!s4dma_from_memory(&d, &b[3]), "EN_DMA clear: refused");
+    /* the address counter counts 24 bits (FLUSH first, as software does between transfers) */
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_FLUSH);
+    s4dma_write(&d, 1, 0xFFFFFFFF);
+    s4dma_to_memory(&d, 0x55);
+    check(s4dma_read(&d, 1) == 0xFF000000, "the address rolls over in 24 bits, the top byte latched");
+    /* a memory error stops the channel till FLUSH */
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_INT_EN);
+    s4dma_write(&d, 1, 0xFFEE0001);
+    s4dma_to_memory(&d, 0x66);
+    check((s4dma_read(&d, 0) & S4DMA_ERR_PEND) && s_dma_irq, "a memory error: ERR_PEND and the interrupt");
+    check(!s4dma_to_memory(&d, 0x67), "the channel stopped");
+    s_ready = 0;
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_INT_EN | S4DMA_FLUSH);
+    check(!(s4dma_read(&d, 0) & (S4DMA_ERR_PEND | S4DMA_FLUSH)) && !s_dma_irq && s_ready == 1,
+          "FLUSH clears it (and reads 0); the device told to go on");
+    /* the byte counter (EN_CNT): TC at zero, then no more until a new count */
+    s4dma_write(&d, 1, 0xFFED3000);
+    s4dma_write(&d, 2, 0xAB000002);
+    check(s4dma_read(&d, 2) == 2, "the count's top byte reads 0");
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_EN_CNT);
+    s4dma_to_memory(&d, 1);
+    check(!(s4dma_read(&d, 0) & S4DMA_TC), "one byte: no TC yet");
+    s4dma_to_memory(&d, 2);
+    check((s4dma_read(&d, 0) & (S4DMA_TC | S4DMA_INT_PEND)) == (S4DMA_TC | S4DMA_INT_PEND), "the second: TC, INT_PEND");
+    check(!s4dma_to_memory(&d, 3), "the counter run out: refused");
+    s4dma_write(&d, 0, S4DMA_WRITE | S4DMA_EN_DMA | S4DMA_EN_CNT | S4DMA_FLUSH);
+    s4dma_write(&d, 2, 1);
+    check(!(s4dma_read(&d, 0) & S4DMA_TC) && s4dma_to_memory(&d, 3), "FLUSH and a new count: going again");
+}
+
+/* ---- 53C90 ---- */
+
+static bool s_esp_irq;
+static uint64_t s_et;
+
+static void esp_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_esp_irq = on;
+}
+
+static void esp_run(ncr53c90_t *c, uint64_t t)
+{
+    for (;;) {
+        uint64_t e = ncr53c90_next_event(c);
+        if (e > t) {
+            break;
+        }
+        s_et = e;
+        ncr53c90_sync(c, e);
+    }
+    s_et = t;
+    ncr53c90_sync(c, t);
+}
+
+static uint8_t er(ncr53c90_t *c, int reg)
+{
+    return ncr53c90_read(c, reg, s_et);
+}
+
+static void ew(ncr53c90_t *c, int reg, uint8_t v)
+{
+    ncr53c90_write(c, reg, v, s_et);
+}
+
+static void esp_tests(void)
+{
+    ncr53c90_t c;
+    const ncr53c90_config_t cfg = { .clock_hz = 25000000, .time_hz = 20000000, .irq = esp_irq };
+    s_et = 0;
+    ncr53c90_init(&c, &cfg);
+    ncr53c90_reset_pin(&c, true, s_et);
+    ew(&c, 8, 0x17);
+    check(er(&c, 8) == 0, "RESET held: writes ignored");
+    ncr53c90_reset_pin(&c, false, s_et);
+    check(er(&c, 4) == 0 && er(&c, 5) == 0 && er(&c, 6) == 0 && er(&c, 7) == 0 && !s_esp_irq,
+          "after reset: status, interrupt, sequence step, FIFO flags 0, INT/ released");
+    ew(&c, 8, 0x17);
+    check(er(&c, 8) == 0x17, "the configuration register reads back");
+    ew(&c, 0x0B, 0x0A);
+    check(er(&c, 0x0B) == 0, "no configuration register 2 (a 53C90, not an A)");
+    /* the FIFO */
+    ew(&c, 2, 0x11);
+    ew(&c, 2, 0x22);
+    ew(&c, 2, 0x33);
+    check(er(&c, 7) == 3, "three bytes in: FIFO flags 3");
+    check(er(&c, 2) == 0x11 && er(&c, 2) == 0x22 && er(&c, 7) == 1, "out in order");
+    for (int i = 0; i < 16; i++) {
+        ew(&c, 2, (uint8_t)i);
+    }
+    check(er(&c, 7) == 16 && (er(&c, 4) & 0x40), "a 17th byte: still 16, gross error");
+    ew(&c, 3, 0x01);
+    check(er(&c, 7) == 0 && er(&c, 2) == 0, "Flush FIFO: empty, the bottom byte 0");
+    /* Reset Chip: the registers locked till the next command (a NOP) */
+    ew(&c, 3, 0x02);
+    check(er(&c, 3) == 0x02 && (er(&c, 4) & 0x40) == 0, "Reset Chip: in the command register, gross error gone");
+    check(er(&c, 8) == 0x07, "the configuration cleared but for the bus ID");
+    ew(&c, 8, 0x47);
+    check(er(&c, 8) == 0x07, "not writable till a command comes");
+    ew(&c, 3, 0x00);
+    ew(&c, 8, 0x47);
+    check(er(&c, 8) == 0x47, "the NOP frees it");
+    ew(&c, 8, 0x07);
+    /* a DMA NOP loads the counter */
+    ew(&c, 0, 0x34);
+    ew(&c, 1, 0x12);
+    check(er(&c, 0) == 0 && er(&c, 1) == 0, "the count written: the counter not loaded");
+    ew(&c, 3, 0x80);
+    check(er(&c, 0) == 0x34 && er(&c, 1) == 0x12, "DMA NOP: the counter loaded");
+    /* a selection with nobody there: CCF 5, timeout 93, target 3 */
+    ew(&c, 9, 5);
+    ew(&c, 5, 0x93);
+    ew(&c, 4, 3);
+    ew(&c, 3, 0x41);
+    check(er(&c, 3) == 0x41 && !s_esp_irq, "Select without ATN under way");
+    /* 0x93 x 8192 x 5 CLK at 25 MHz (240.8 ms), arbitration 3.4 us, the abort delay 200 us */
+    uint64_t t0 = s_et, done = 147ull * 8192 * 5 * 20 / 25 + 68 + 4000;
+    esp_run(&c, t0 + done - 4000 - 1);
+    check(!s_esp_irq, "no interrupt before the timeout and the selection abort delay");
+    esp_run(&c, t0 + done);
+    check(s_esp_irq, "the timeout's interrupt");
+    check(er(&c, 4) == 0x00 && er(&c, 6) == 0 && er(&c, 3) == 0,
+          "status: phase lines released, sequence step 0, the command register cleared");
+    check(er(&c, 5) == 0x20 && !s_esp_irq, "interrupt register: disconnect; reading it releases INT/");
+    check(er(&c, 5) == 0x00, "and clears it");
+    /* illegal commands: initiator and target ones while disconnected; the 53C90A's Select with ATN3 */
+    ew(&c, 3, 0x10);
+    check(s_esp_irq && er(&c, 3) == 0 && er(&c, 5) == 0x40, "Transfer Information disconnected: illegal command");
+    ew(&c, 3, 0x46);
+    check(er(&c, 5) == 0x40, "Select with ATN3: illegal on a 53C90");
+    /* stacked interrupts */
+    ew(&c, 3, 0x22);
+    ew(&c, 3, 0x45);
+    check(er(&c, 5) == 0x40 && s_esp_irq, "two interrupts: the first read, INT/ stays for the second");
+    check(er(&c, 5) == 0x08 && !s_esp_irq, "the second: Disable Selection's function complete");
+    /* commands behind a selection: a third overwrites the top */
+    ew(&c, 3, 0x42);
+    ew(&c, 3, 0x45);
+    ew(&c, 3, 0x45);
+    check(er(&c, 4) & 0x40, "the command register's top overwritten: gross error");
+    esp_run(&c, s_et + done);
+    check(er(&c, 5) == 0x20 && !s_esp_irq, "the timeout clears the command register: one interrupt");
+    /* Enable Selection with DMA, then a DMA selection: illegal */
+    ew(&c, 3, 0xC4);
+    check(!s_esp_irq, "Enable Selection: no interrupt");
+    ew(&c, 3, 0xC1);
+    check(er(&c, 5) == 0x40, "a DMA selection after a DMA Enable Selection: illegal");
+    /* the SCSI bus reset: back through RSTI, interrupt unless disabled */
+    ew(&c, 3, 0x03);
+    check(s_esp_irq, "Reset SCSI Bus: SCSI reset detected");
+    check(er(&c, 5) == 0x80 && s_esp_irq, "read while RST is still on the bus: a new interrupt");
+    esp_run(&c, s_et + 130 * 5 * 20 / 25 + 1);
+    check(er(&c, 5) == 0x80 && !s_esp_irq, "read after RST's 130 x CCF clocks: gone");
+    ew(&c, 8, 0x47);
+    ew(&c, 3, 0x03);
+    check(!s_esp_irq, "with the reset interrupt disabled: none");
+}
+
+/* ---- LANCE ---- */
+
+static uint8_t s_lmem[65536];           /* the LANCE's addresses 0-FFFF; 0x800000 up: no READY */
+static bool s_lance_irq;
+static uint64_t s_lt;
+
+static int lance_read(void *ctx, uint32_t a, uint8_t *buf, int n)
+{
+    (void)ctx;
+    for (int i = 0; i < n; i++) {
+        if ((a + (uint32_t)i) & 0x800000) {
+            return 1;
+        }
+        buf[i] = s_lmem[(a + (uint32_t)i) & 0xFFFF];
+    }
+    return 0;
+}
+
+static int lance_write(void *ctx, uint32_t a, const uint8_t *buf, int n)
+{
+    (void)ctx;
+    for (int i = 0; i < n; i++) {
+        if ((a + (uint32_t)i) & 0x800000) {
+            return 1;
+        }
+        s_lmem[(a + (uint32_t)i) & 0xFFFF] = buf[i];
+    }
+    return 0;
+}
+
+static void lance_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_lance_irq = on;
+}
+
+static void lance_run(am7990_t *l, uint64_t t)
+{
+    for (;;) {
+        uint64_t e = am7990_next_event(l);
+        if (e > t) {
+            break;
+        }
+        s_lt = e;
+        am7990_sync(l, e);
+    }
+    s_lt = t;
+    am7990_sync(l, t);
+}
+
+static void put16(uint32_t a, uint16_t v)
+{
+    s_lmem[a] = (uint8_t)(v >> 8);
+    s_lmem[a + 1] = (uint8_t)v;
+}
+
+static uint16_t get16(uint32_t a)
+{
+    return (uint16_t)(s_lmem[a] << 8 | s_lmem[a + 1]);
+}
+
+static void csr(am7990_t *l, int n, uint16_t v)
+{
+    am7990_write(l, 1, (uint16_t)n, s_lt);
+    am7990_write(l, 0, v, s_lt);
+}
+
+static uint16_t csr_get(am7990_t *l, int n)
+{
+    am7990_write(l, 1, (uint16_t)n, s_lt);
+    return am7990_read(l, 0, s_lt);
+}
+
+/* The initialization block at 0x100 (the mode, PADR 08:00:20:C0:FF:EE, the
+ * filter 0, 2 receive entries at 0x200, 2 transmit entries at 0x300) and
+ * the LANCE stopped, initialized from it, started
+ */
+static void lance_setup(am7990_t *l, uint16_t mode, uint16_t csr3)
+{
+    memset(s_lmem, 0, sizeof(s_lmem));
+    put16(0x100, mode);
+    put16(0x102, 0x0008);
+    put16(0x104, 0xC020);
+    put16(0x106, 0xEEFF);
+    put16(0x110, 0x0200);
+    put16(0x112, 1 << 13);
+    put16(0x114, 0x0300);
+    put16(0x116, 1 << 13);
+    csr(l, 0, AM7990_STOP);
+    csr(l, 1, 0x0100);
+    csr(l, 2, 0x0000);
+    csr(l, 3, csr3);
+    csr(l, 0, AM7990_INIT);
+    lance_run(l, s_lt + 12 * 12 + 1);
+    csr(l, 0, AM7990_IDON);
+    csr(l, 0, AM7990_STRT);
+}
+
+/* A transmit descriptor (entry e: buffer, bytes, OWN STP ENP) and a demand */
+static void lance_send(am7990_t *l, int e, uint16_t buf, int n)
+{
+    put16(0x300 + 8 * e, buf);
+    put16(0x304 + 8 * e, (uint16_t)(-n & 0xFFFF));
+    put16(0x306 + 8 * e, 0);
+    put16(0x302 + 8 * e, 0x8000 | 0x0200 | 0x0100);
+    csr(l, 0, AM7990_TDMD);
+}
+
+static void lance_tests(void)
+{
+    am7990_t l;
+    const am7990_config_t cfg = { .time_hz = 20000000, .dma_read = lance_read, .dma_write = lance_write,
+                                  .irq = lance_irq };
+    s_lt = 0;
+    am7990_init(&l, &cfg);
+    check(am7990_read(&l, 0, s_lt) == AM7990_STOP && am7990_read(&l, 1, s_lt) == 0, "after reset: CSR0 STOP, RAP 0");
+    am7990_write(&l, 1, 0xFFFF, s_lt);
+    check(am7990_read(&l, 1, s_lt) == 3, "RAP: two bits");
+    csr(&l, 1, 0x1235);
+    csr(&l, 3, 0xFFFF);
+    check(csr_get(&l, 1) == 0x1234 && csr_get(&l, 3) == 7, "CSR1's bit 0 and CSR3's reserved bits read 0");
+    csr(&l, 0, AM7990_INEA);
+    check(!(csr_get(&l, 0) & AM7990_INEA), "INEA can't be set while stopped");
+    /* initialization: 12 words by DMA */
+    memset(s_lmem, 0, sizeof(s_lmem));
+    put16(0x100, 0x0003);
+    csr(&l, 1, 0x0100);
+    csr(&l, 2, 0);
+    csr(&l, 0, AM7990_INIT | AM7990_INEA);
+    check(csr_get(&l, 0) == (AM7990_INIT | AM7990_INEA) && !s_lance_irq, "INIT: STOP cleared, INEA taken with it");
+    lance_run(&l, s_lt + 12 * 12 + 1);
+    check(csr_get(&l, 0) == (AM7990_IDON | AM7990_INTR | AM7990_INEA | AM7990_INIT) && s_lance_irq,
+          "the block read: IDON, INTR, the interrupt");
+    csr(&l, 0, AM7990_IDON | AM7990_INEA);
+    check(!(csr_get(&l, 0) & AM7990_IDON) && !s_lance_irq, "IDON cleared by writing 1");
+    csr(&l, 0, AM7990_STRT);
+    check(!(csr_get(&l, 0) & (AM7990_TXON | AM7990_RXON)), "STRT with DTX and DRX: neither turns on");
+    csr(&l, 1, 0x5678);
+    check(csr_get(&l, 1) == 0x0100, "CSR1 not written while running");
+    csr(&l, 0, AM7990_STOP | AM7990_INIT);
+    check(csr_get(&l, 0) == AM7990_STOP && csr_get(&l, 3) == 0, "STOP overrides INIT, clears CSR3");
+    /* a frame sent with no transceiver: LCAR, CERR */
+    lance_setup(&l, 0x0000, 4);
+    check(csr_get(&l, 0) == (AM7990_INIT | AM7990_STRT | AM7990_TXON | AM7990_RXON), "started: TXON, RXON");
+    lance_send(&l, 0, 0x1000, 60);
+    uint64_t t0 = s_lt, wire = (8 + 60 + 4) * 8 * 2;    /* bits at 10 Mbit/s, 2 clocks each */
+    lance_run(&l, t0 + wire - 1);
+    check(get16(0x302) & 0x8000, "still owned while on the wire");
+    lance_run(&l, t0 + wire);
+    check((get16(0x302) & 0xC000) == 0x4000 && get16(0x306) == 0x0800,
+          "sent: OWN cleared, ERR; TMD3 LCAR (no carrier)");
+    check((csr_get(&l, 0) & (AM7990_ERR | AM7990_CERR | AM7990_TINT | AM7990_INTR)) ==
+          (AM7990_ERR | AM7990_CERR | AM7990_TINT | AM7990_INTR), "CSR0: TINT, CERR (no heartbeat), ERR");
+    /* internal loopback, promiscuous: "123456789" and its CRC (CBF43926) back in the receive ring */
+    lance_setup(&l, 0x8000 | 0x0040 | 0x0004, 4);
+    put16(0x200, 0x2000);
+    put16(0x204, (uint16_t)-64);
+    put16(0x202, 0x8000);
+    memcpy(s_lmem + 0x1000, "123456789", 9);
+    lance_send(&l, 0, 0x1000, 9);
+    lance_run(&l, s_lt + 1000);
+    check((get16(0x202) & 0xFF00) == 0x0300 && get16(0x206) == 13, "received: OWN cleared, STP ENP, MCNT 13 (with the CRC)");
+    check(!memcmp(s_lmem + 0x2000, "123456789\x26\x39\xF4\xCB", 13), "the frame and its CRC, low byte first");
+    check(get16(0x306) == 0 && (csr_get(&l, 0) & (AM7990_RINT | AM7990_TINT | AM7990_CERR)) == (AM7990_RINT | AM7990_TINT),
+          "RINT and TINT; no LCAR or CERR in internal loopback");
+    /* no receive buffer: MISS */
+    lance_send(&l, 1, 0x1000, 9);
+    lance_run(&l, s_lt + 1000);
+    check(csr_get(&l, 0) & AM7990_MISS, "the next entry not owned: MISS");
+    /* BSWP clear: the bus's bytes swapped in pairs; the address filter (not promiscuous) */
+    lance_setup(&l, 0x0040 | 0x0004 | 0x0008, 0);
+    put16(0x200, 0x2000);
+    put16(0x204, (uint16_t)-64);
+    put16(0x202, 0x8000);
+    memcpy(s_lmem + 0x1000, "\x00\x08\xC0\x20\xEE\xFF\x02\x01", 8);
+    lance_send(&l, 0, 0x1000, 8);
+    lance_run(&l, s_lt + 1000);
+    check(get16(0x206) == 8 && !memcmp(s_lmem + 0x2000, s_lmem + 0x1000, 8),
+          "without BSWP, to our address (08:00:20:C0:FF:EE as the wire has it), DTCR: 8 bytes back as they were");
+    put16(0x208, 0x2100);
+    put16(0x20C, (uint16_t)-64);
+    put16(0x20A, 0x8000);
+    s_lmem[0x1001] = 0x09;
+    lance_send(&l, 1, 0x1000, 8);
+    lance_run(&l, s_lt + 1000);
+    check(get16(0x20A) == 0x8000, "another address: not received");
+    /* OWN without STP: handed back with TINT */
+    lance_setup(&l, 0x0000, 4);
+    put16(0x302, 0x8000 | 0x0100);
+    csr(&l, 0, AM7990_TDMD);
+    lance_run(&l, s_lt + 100);
+    check(get16(0x302) == 0x0100 && (csr_get(&l, 0) & AM7990_TINT), "OWN without STP: handed back, TINT");
+    /* the initialization block where memory gives no READY: MERR */
+    csr(&l, 0, AM7990_STOP);
+    csr(&l, 2, 0x80);
+    csr(&l, 0, AM7990_INIT);
+    lance_run(&l, s_lt + 1000);
+    check((csr_get(&l, 0) & (AM7990_MERR | AM7990_IDON | AM7990_ERR | AM7990_INTR)) ==
+          (AM7990_MERR | AM7990_ERR | AM7990_INTR), "no READY: MERR, no IDON");
+}
+
 int main(void)
 {
     scc_tests();
     nvram_tests();
     fdc_tests();
+    dma_tests();
+    esp_tests();
+    lance_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

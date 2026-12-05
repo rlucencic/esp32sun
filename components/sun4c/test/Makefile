@@ -12,9 +12,11 @@ PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/machine_test $(BUILD)/chips_test $(PROMS)
 
-$(BUILD)/chips_test: chips_test.c $(SUN4C)/z8530.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(HDRS)
+CHIPS   := $(SUN4C)/z8530.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(SUN4C)/s4dma.c $(SUN4C)/ncr53c90.c $(SUN4C)/am7990.c
+
+$(BUILD)/chips_test: chips_test.c $(CHIPS) $(HDRS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) chips_test.c $(SUN4C)/z8530.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c -o $@
+	$(CC) $(CFLAGS) chips_test.c $(CHIPS) -o $@
 
 $(BUILD)/machine_test: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)

@@ -17,7 +17,8 @@
  *   SUN_SD1=<image>    ... at target 1 (sd1)
  *   SUN_CD=<image>     the CD-ROM at target 6 (sr0), read only
  *   SUN_FD=<image>     a diskette in the floppy drive (1.44 MB or 720 KB), read and written in place
- *   SUN_SCRIPT=<file>  typing that waits for ttya: lines "<text>|<typed>[|<ms>]", each
+ *   SUN_SCRIPT=<file>  typing that waits for ttya: lines "<text>|<typed>[|<ms>]" (<typed> may
+ *                      hold '|': only a last field that's a number is the delay), each
  *                      waiting for <text> in ttya's output since the last line's
  *                      match, then typing (\r Return, \B a break) <ms> later (default
  *                      300); an empty <text> doesn't wait; # comments (\# a #)
@@ -127,9 +128,9 @@ static void load_script(const char *path)
         script_line_t *l = &s_script[s_script_n++];
         char *bar = strchr(line, '|');
         *bar = 0;
-        char *text = bar + 1, *bar2 = strchr(text, '|');
+        char *text = bar + 1, *bar2 = strrchr(text, '|');   /* (a last field that's a number: the delay) */
         l->delay_ms = 300;
-        if (bar2) {
+        if (bar2 && bar2[1] && strspn(bar2 + 1, "0123456789. ") == strlen(bar2 + 1)) {
             *bar2 = 0;
             l->delay_ms = atof(bar2 + 1);
         }

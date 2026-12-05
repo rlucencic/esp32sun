@@ -292,8 +292,10 @@ void sun4c_serial_break(sun4c_t *m, int line, bool on)
 }
 
 /* ---- The floppy controller (PM 4.2.1.8): the 82072 at 0xF7200000 (A0 =
- * PA0), level 11. The drive answers when the controller selects unit 1 (or
- * 3, the PM says) and the auxiliary register's bit 3 selects it ---- */
+ * PA0), level 11. The one drive answers while the auxiliary register's bit
+ * 3 selects it, whatever unit a command names: the PROM 2.9 uses unit 1,
+ * SunOS 4.1.4 (and NetBSD's sun4c driver) unit 0, both on real machines
+ * (traced 2026-12-05) ---- */
 
 static void fdc_irq(void *ctx, bool on)
 {
@@ -308,10 +310,11 @@ static void audio_irq(void *ctx, bool on)
     sun4c_irq(ctx, 13, 1, on);
 }
 
-static bool fdc_drive(void *ctx, int unit)
+static int fdc_drive(void *ctx, int unit)
 {
     const sun4c_t *m = ctx;
-    return (unit & 1) && (m->aux & 0x08);
+    (void)unit;
+    return (m->aux & 0x08) ? 0 : -1;
 }
 
 /* ---- I/O tracing (sun4c_t.io_trace_lo/hi) ---- */
@@ -334,13 +337,13 @@ static void io_trace(sun4c_t *m, bool write, uint32_t addr, int size, uint32_t v
 
 static uint8_t aux_read(const sun4c_t *m)
 {
-    bool changed = (m->aux & 0x08) && i82072_disk_changed(&m->fdc, 1);
+    bool changed = (m->aux & 0x08) && i82072_disk_changed(&m->fdc, 0);
     return (uint8_t)(0xE0 | (changed ? 0x10 : 0) | (m->aux & 0x0F));
 }
 
 void sun4c_floppy_insert(sun4c_t *m, const i82072_diskette_t *d)
 {
-    i82072_insert(&m->fdc, 1, d, sparc_clk(&m->cpu));
+    i82072_insert(&m->fdc, 0, d, sparc_clk(&m->cpu));
     plan_events(m);
 }
 
@@ -685,8 +688,8 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
             if ((v & 0x04) && !(m->aux & 0x04)) {
                 i82072_tc(&m->fdc, sparc_clk(&m->cpu));         /* the terminal count pulse */
             }
-            if ((m->aux & 0x02) && !(v & 0x02) && (v & 0x08) && m->fdc.disk_in[1]) {
-                i82072_insert(&m->fdc, 1, NULL, sparc_clk(&m->cpu));    /* eject (the selected drive's) */
+            if ((m->aux & 0x02) && !(v & 0x02) && (v & 0x08) && m->fdc.disk_in[0]) {
+                i82072_insert(&m->fdc, 0, NULL, sparc_clk(&m->cpu));    /* eject (the selected drive's) */
                 if (m->cfg.floppy_ejected) {
                     m->cfg.floppy_ejected(m->cfg.ctx);
                 }
@@ -1052,7 +1055,7 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     scc.irq = scc1_irq;
     z8530_init(&m->scc[1], &scc);
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
-    i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_present = fdc_drive };
+    i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_of = fdc_drive };
     i82072_init(&m->fdc, &fdc);
     const am79c30_config_t audio = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = audio_irq };
     am79c30_init(&m->audio, &audio);

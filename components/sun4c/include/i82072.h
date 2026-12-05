@@ -9,7 +9,9 @@
  * A0 1, the drive control timers (SPECIFY's step rate, CONFIGURE's motor
  * delays counted in index pulses), the INT line.
  *
- * The drive is the machine's: present on the units it says, its track 0,
+ * The drives are the machine's: which one a unit's commands reach (the
+ * board's select wiring: on the SPARCstation 1 the auxiliary register
+ * selects the one drive, whatever unit a command names), its track 0,
  * write protect and ready lines, a diskette or none (no diskette: no index
  * pulses, so a command that waits for them waits, as on the real one). A
  * diskette is a raw image (i82072_diskette_t: 1.44 MB or 720 KB, 512-byte
@@ -47,14 +49,15 @@ typedef struct {
     uint32_t time_hz;
     void *ctx;
     void (*irq)(void *ctx, bool on);                /* the INT pin */
-    /* Whether a drive answers on unit 0-3 now (the machine's select wiring) */
-    bool (*drive_present)(void *ctx, int unit);
+    /* The drive (0-3) a unit's commands reach now, -1: none (RDY low) */
+    int (*drive_of)(void *ctx, int unit);
 } i82072_config_t;
 
 /* A data command's progress */
 typedef struct {
     uint8_t op;                     /* the command's low five bits */
-    uint8_t unit, head;             /* the drive and the head now */
+    uint8_t unit, head;             /* the unit the command names, the head now */
+    int8_t drive;                   /* the drive it reaches */
     uint8_t c, h, r, n, eot, gpl, dtl;  /* the command's parameters; r the sector now, h the ID's head */
     uint8_t h0;                     /* H as the command gave it */
     bool mt, sk;
@@ -99,7 +102,7 @@ typedef struct {
         bool done;                  /* its interrupt pending (SENSE INTERRUPT reports it) */
         uint8_t st0;
     } seek[4];
-    /* the drive's head (one drive's mechanism per unit) */
+    /* each drive's head */
     int head_cyl[4];
     /* the motor */
     bool motor;
@@ -123,12 +126,12 @@ void i82072_write(i82072_t *c, int a0, uint8_t v, uint64_t now);
 void i82072_tc(i82072_t *c, uint64_t now);
 void i82072_sync(i82072_t *c, uint64_t now);
 uint64_t i82072_next_event(const i82072_t *c);
-/* A diskette into a unit's drive (NULL: taken out); both change the disk
- * change line
+/* A diskette into a drive (NULL: taken out); both change the disk change
+ * line
  */
-void i82072_insert(i82072_t *c, int unit, const i82072_diskette_t *d, uint64_t now);
+void i82072_insert(i82072_t *c, int drive, const i82072_diskette_t *d, uint64_t now);
 /* The drive's disk change line (the SPARCstation 1's auxiliary register
  * bit 4): set while there's no diskette and after one is put in, cleared
  * by a step with a diskette in
  */
-bool i82072_disk_changed(const i82072_t *c, int unit);
+bool i82072_disk_changed(const i82072_t *c, int drive);

@@ -23,7 +23,8 @@
  * taken.
  *
  * Choices the sheet leaves to the board, as this machine wires them: a
- * drive's ready line is its presence (the machine's drive_present());
+ * drive's ready line is its presence (the machine's drive_of(): a drive
+ * the unit reaches);
  * without a diskette it gives no index pulses and reports write protected
  * (the common 3.5" drive's behaviour); the disk turns whenever a diskette
  * is in (no motor-on delay: MON isn't waited for); the head loads at once
@@ -77,9 +78,11 @@ enum {
 #define DATA_START  60                          /* the first data byte, from the sector's start */
 #define SECTOR_BODY 574                         /* to the data field's CRC's end */
 
-static bool present(const i82072_t *c, int unit)
+/* The drive a unit's commands reach, -1 none */
+static int drv(const i82072_t *c, int unit)
 {
-    return c->cfg.drive_present ? c->cfg.drive_present(c->cfg.ctx, unit) : false;
+    int d = c->cfg.drive_of ? c->cfg.drive_of(c->cfg.ctx, unit) : -1;
+    return d >= 0 && d < 4 ? d : -1;
 }
 
 static int threshold(const i82072_t *c)
@@ -201,21 +204,21 @@ bool i82072_diskette_geometry(uint32_t bytes, i82072_diskette_t *d)
     return false;
 }
 
-void i82072_insert(i82072_t *c, int unit, const i82072_diskette_t *d, uint64_t now)
+void i82072_insert(i82072_t *c, int drive, const i82072_diskette_t *d, uint64_t now)
 {
     i82072_sync(c, now);
-    unit &= 3;
-    c->disk_in[unit] = d != NULL;
+    drive &= 3;
+    c->disk_in[drive] = d != NULL;
     if (d) {
-        c->disk[unit] = *d;
-        c->index0[unit] = c->now;               /* (turning from here: the first index pulse now) */
+        c->disk[drive] = *d;
+        c->index0[drive] = c->now;              /* (turning from here: the first index pulse now) */
     }
-    c->changed[unit] = true;
+    c->changed[drive] = true;
 }
 
-bool i82072_disk_changed(const i82072_t *c, int unit)
+bool i82072_disk_changed(const i82072_t *c, int drive)
 {
-    return c->changed[unit & 3];
+    return c->changed[drive & 3];
 }
 
 /* ---- The diskette turning ---- */
@@ -262,11 +265,11 @@ static uint32_t sector_start(const i82072_t *c, int unit, int k)
 /* The head can read address marks: a diskette, written at the rate the
  * DSR selects, the head on one of its tracks
  */
-static bool marks(const i82072_t *c, int unit, int head)
+static bool marks(const i82072_t *c, int drive, int head)
 {
-    const i82072_diskette_t *d = &c->disk[unit];
-    return c->disk_in[unit] && present(c, unit) && d->kbps == rate(c) && c->head_cyl[unit] >= 0 &&
-           c->head_cyl[unit] < d->cylinders && head < d->heads;
+    const i82072_diskette_t *d = &c->disk[drive];
+    return c->disk_in[drive] && d->kbps == rate(c) && c->head_cyl[drive] >= 0 && c->head_cyl[drive] < d->cylinders &&
+           head < d->heads;
 }
 
 static uint32_t image_offset(const i82072_t *c, int unit, int head, int r)
@@ -278,15 +281,15 @@ static uint32_t image_offset(const i82072_t *c, int unit, int head, int r)
 /* A step pulse: the head moves (where a drive answers); with a diskette
  * in, the disk change line clears
  */
-static void step_pulse(i82072_t *c, int unit, int dir)
+static void step_pulse(i82072_t *c, int drive, int dir)
 {
-    if (!present(c, unit)) {
+    if (drive < 0) {
         return;
     }
-    c->head_cyl[unit] += dir;
-    c->head_cyl[unit] = c->head_cyl[unit] < 0 ? 0 : c->head_cyl[unit] > 85 ? 85 : c->head_cyl[unit];
-    if (c->disk_in[unit]) {
-        c->changed[unit] = false;
+    c->head_cyl[drive] += dir;
+    c->head_cyl[drive] = c->head_cyl[drive] < 0 ? 0 : c->head_cyl[drive] > 85 ? 85 : c->head_cyl[drive];
+    if (c->disk_in[drive]) {
+        c->changed[drive] = false;
     }
 }
 
@@ -314,9 +317,10 @@ static void seek_end(i82072_t *c, int unit, uint8_t st0)
 static void seek_step(i82072_t *c, int unit)
 {
     typeof(c->seek[0]) *s = &c->seek[unit];
-    bool drive = present(c, unit);
+    int dv = drv(c, unit);
+    bool drive = dv >= 0;
     if (s->target < 0) {                        /* recalibrate: until track 0, at most 256 pulses */
-        if (drive && c->head_cyl[unit] == 0) {
+        if (drive && c->head_cyl[dv] == 0) {
             c->pcn[unit] = 0;
             seek_end(c, unit, ST0_SE | (uint8_t)unit);
             return;
@@ -325,14 +329,14 @@ static void seek_step(i82072_t *c, int unit)
             seek_end(c, unit, ST0_IC_ABNORMAL | ST0_SE | ST0_EC | (uint8_t)unit);
             return;
         }
-        step_pulse(c, unit, -1);
+        step_pulse(c, dv, -1);
     } else if (s->target == 256) {              /* relative: a count of pulses */
         if (s->steps_left-- == 0) {
             seek_end(c, unit, (drive ? 0 : ST0_IC_ABNORMAL | ST0_NR) | ST0_SE | (uint8_t)unit);
             return;
         }
         c->pcn[unit] = (uint8_t)(c->pcn[unit] + s->dir);
-        step_pulse(c, unit, s->dir);
+        step_pulse(c, dv, s->dir);
     } else {                                    /* seek: PCN toward NCN */
         if (c->pcn[unit] == s->target) {
             seek_end(c, unit, (drive ? 0 : ST0_IC_ABNORMAL | ST0_NR) | ST0_SE | (uint8_t)unit);
@@ -340,7 +344,7 @@ static void seek_step(i82072_t *c, int unit)
         }
         int d = c->pcn[unit] < s->target ? 1 : -1;
         c->pcn[unit] = (uint8_t)(c->pcn[unit] + d);
-        step_pulse(c, unit, d);
+        step_pulse(c, dv, d);
     }
     s->next_step += step_time(c);
 }
@@ -398,7 +402,7 @@ static void fail(i82072_t *c, uint8_t st0, uint8_t st1, uint8_t st2)
 static void find(i82072_t *c)
 {
     i82072_xfer_t *x = &c->x;
-    int u = x->unit;
+    int u = x->drive;
     if (!c->disk_in[u]) {                       /* no index pulses: the command waits for them */
         x->next = NEVER;
         return;
@@ -500,12 +504,12 @@ static void fifo_pushed(i82072_t *c, bool last_of_sector)
 static void exec_event(i82072_t *c)
 {
     i82072_xfer_t *x = &c->x;
-    int u = x->unit;
+    int u = x->drive;
     switch (x->stage) {
     case X_SEEK:
-        while (c->pcn[u] != x->c) {             /* (the steps done: the head where they took it) */
-            int d = c->pcn[u] < x->c ? 1 : -1;
-            c->pcn[u] = (uint8_t)(c->pcn[u] + d);
+        while (c->pcn[x->unit] != x->c) {       /* (the steps done: the head where they took it) */
+            int d = c->pcn[x->unit] < x->c ? 1 : -1;
+            c->pcn[x->unit] = (uint8_t)(c->pcn[x->unit] + d);
             step_pulse(c, u, d);
         }
         if (x->op == OP_FORMAT) {
@@ -648,10 +652,11 @@ static void start_data(i82072_t *c)
     c->phase = FDC_EXEC;
     c->fifo_n = 0;
     c->req = false;
-    int u = x->unit;
+    x->drive = (int8_t)drv(c, x->unit);
+    int u = x->drive;
     if (x->op == OP_READ_ID) {
         x->h = x->head;
-        if (!present(c, u)) {
+        if (u < 0) {
             fail(c, ST0_NR, 0, 0);
             return;
         }
@@ -664,7 +669,7 @@ static void start_data(i82072_t *c)
         x->sc = k[3];
         x->gpl = k[4];
         x->fill = k[5];
-        x->c = (uint8_t)c->pcn[u];
+        x->c = (uint8_t)c->pcn[x->unit];
         x->h = x->head;
         c->sc_eot = x->sc;
     } else {
@@ -678,7 +683,7 @@ static void start_data(i82072_t *c)
         c->sc_eot = x->eot;
     }
     x->h0 = x->h;
-    if (!present(c, u)) {                       /* the drive's RDY low: not ready, at once */
+    if (u < 0) {                                /* the drive's RDY low: not ready, at once */
         fail(c, ST0_NR, 0, 0);
         return;
     }
@@ -691,9 +696,9 @@ static void start_data(i82072_t *c)
         c->req = true;                          /* the FIFO wants bytes from the start */
         update_irq(c);
     }
-    if (x->op != OP_FORMAT && (c->eis_fifo & 0x40) && c->pcn[u] != x->c) {  /* the implied seek */
+    if (x->op != OP_FORMAT && (c->eis_fifo & 0x40) && c->pcn[x->unit] != x->c) {  /* the implied seek */
         x->stage = X_SEEK;
-        int steps = c->pcn[u] > x->c ? c->pcn[u] - x->c : x->c - c->pcn[u];
+        int steps = c->pcn[x->unit] > x->c ? c->pcn[x->unit] - x->c : x->c - c->pcn[x->unit];
         x->next = c->now + (uint64_t)steps * step_time(c);
         return;
     }
@@ -776,10 +781,10 @@ static void execute(i82072_t *c)
         to_idle(c);
         break;
     case 0x04: {                                /* SENSE DRIVE STATUS */
-        bool drive = present(c, unit);
-        bool wp = !c->disk_in[unit] || c->disk[unit].write_protected;
-        uint8_t st3 = (uint8_t)((k[1] & 7) | (drive ? ST3_RDY | (wp ? ST3_WP : 0) : 0) |
-                                (drive && c->head_cyl[unit] == 0 ? ST3_T0 : 0));
+        int d = drv(c, unit);
+        bool wp = d < 0 || !c->disk_in[d] || c->disk[d].write_protected;
+        uint8_t st3 = (uint8_t)((k[1] & 7) | (d >= 0 ? ST3_RDY | (wp ? ST3_WP : 0) : 0) |
+                                (d >= 0 && c->head_cyl[d] == 0 ? ST3_T0 : 0));
         start_result(c, &st3, 1, false);
         break;
     }

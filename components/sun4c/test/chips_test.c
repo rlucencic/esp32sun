@@ -251,10 +251,10 @@ static void fdc_irq(void *ctx, bool on)
     s_fdc_irq = on;
 }
 
-static bool fdc_present(void *ctx, int unit)
+static int fdc_present(void *ctx, int unit)    /* (a test board: drive 1 on unit 1) */
 {
     (void)ctx;
-    return unit == 1 && s_drive_on_1;
+    return unit == 1 && s_drive_on_1 ? 1 : -1;
 }
 
 static uint64_t s_t;
@@ -292,7 +292,7 @@ static void fdc_tests(void)
 {
     i82072_t c;
     const uint32_t hz = 20000000;
-    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_present = fdc_present };
+    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_of = fdc_present };
     s_t = 0;
     i82072_init(&c, &cfg);
     uint8_t r[16];
@@ -415,7 +415,7 @@ static void fdc_disk_tests(void)
 {
     i82072_t c;
     const uint32_t hz = 20000000;
-    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_present = fdc_present };
+    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_of = fdc_present };
     i82072_diskette_t d;
     check(i82072_diskette_geometry(1474560, &d) && d.sectors == 18 && d.kbps == 500 &&
           i82072_diskette_geometry(737280, &d) && d.sectors == 9 && d.kbps == 250 &&

@@ -1,0 +1,7 @@
+# The interpreter in internal RAM: on the Tab5 code runs from PSRAM through
+# the caches, and the emulated RAM (PSRAM too) streaming through them threw
+# it out: the PROM's memory tests ran 15 times slower (2026-12-05)
+[mapping:sparc]
+archive: libsparc.a
+entries:
+    sparc (noflash)

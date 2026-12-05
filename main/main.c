@@ -8,8 +8,10 @@
  * boot PROM from its flash partition, the NVRAM in NVS, ttya to the log and
  * the console, status.
  *
- * Where it stands (TODO.md): the PROM runs to its ok prompt on ttya; no
- * floppy, disks, framebuffer or keyboard yet, so the screen stays black.
+ * Where it stands (TODO.md): the PROM runs on ttya; no framebuffer yet, so
+ * the screen shows a terminal on ttya (esp32emu's components/term: what a
+ * real SPARCstation 1 without one would be talking to), the keyboard
+ * typing into it.
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -25,6 +27,7 @@
 #include "emu/emu.h"
 #include "settings.h"
 #include "sun4c.h"
+#include "term.h"
 
 static const char *TAG = "main";
 
@@ -33,6 +36,7 @@ static const char *TAG = "main";
  * internal RAM if it fits (its MMU and registers are hot) ---- */
 
 static uint8_t *s_set[4];
+static uint8_t *s_cache_ram;            /* (PSRAM: the PROM's cache tests only) */
 static sun4c_t *s_mach;
 static bool s_running;
 static uint32_t s_frame_rem;
@@ -43,6 +47,7 @@ static void reserve_memory(void)
     for (int i = 0; i < 4; i++) {
         s_set[i] = heap_caps_malloc(4u << 20, MALLOC_CAP_SPIRAM);
     }
+    s_cache_ram = heap_caps_calloc(1, SUN4C_CACHE_RAM_BYTES, MALLOC_CAP_SPIRAM);
     s_mach = heap_caps_malloc(sizeof(*s_mach), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     bool internal = s_mach != NULL;
     if (!s_mach) {
@@ -136,12 +141,16 @@ static pthread_mutex_t s_type_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char s_type_buf[1024];
 static unsigned s_type_head, s_type_tail;
 
+/* The terminal on ttya, drawn on the screen: grey on black */
+static term_t s_term;
+
 static void serial_tx(void *ctx, int line, uint8_t byte)
 {
     (void)ctx;
     if (line != SUN4C_TTYA) {
         return;
     }
+    term_put(&s_term, byte);
     s_tty_ring[s_tty_pos++ % sizeof(s_tty_ring)] = (char)byte;
     if (byte == '\n' || s_tty_len == (int)sizeof(s_tty_line) - 1) {
         s_tty_line[s_tty_len] = 0;
@@ -152,16 +161,51 @@ static void serial_tx(void *ctx, int line, uint8_t byte)
     }
 }
 
-static void type_text(const char *text)
+static void type_bytes(const uint8_t *bytes, int n)
 {
     pthread_mutex_lock(&s_type_mutex);
-    for (; *text && s_type_head - s_type_tail < sizeof(s_type_buf); text++) {
-        s_type_buf[s_type_head++ % sizeof(s_type_buf)] = *text == '\n' ? '\r' : *text;
+    for (int i = 0; i < n && s_type_head - s_type_tail < sizeof(s_type_buf); i++) {
+        s_type_buf[s_type_head++ % sizeof(s_type_buf)] = (char)bytes[i];
     }
     pthread_mutex_unlock(&s_type_mutex);
 }
 
-static int s_break;                     /* the console's B: 2 asked, 1 held for a frame */
+static void type_text(const char *text)
+{
+    for (; *text; text++) {
+        uint8_t c = *text == '\n' ? '\r' : (uint8_t)*text;
+        type_bytes(&c, 1);
+    }
+}
+
+static int s_break;                     /* the console's B, Pause: 2 asked, 1 held for a frame */
+
+/* The keyboard (Bluetooth, USB, the Tab5's): keys as the terminal on ttya
+ * sends them (term_key(): a US layout); Pause/Break a break on the line
+ * (the PROM's abort, as Stop-A)
+ */
+static uint8_t s_mods;
+
+static void hid_key(uint8_t usage, bool pressed)
+{
+    if (usage >= 0xE0 && usage <= 0xE7) {
+        s_mods = (uint8_t)(pressed ? s_mods | (1u << (usage - 0xE0)) : s_mods & ~(1u << (usage - 0xE0)));
+        return;
+    }
+    if (usage == 0x48) {
+        if (pressed) {
+            pthread_mutex_lock(&s_type_mutex);
+            s_break = 2;
+            pthread_mutex_unlock(&s_type_mutex);
+        }
+        return;
+    }
+    uint8_t out[4];
+    int n = pressed ? term_key(usage, (s_mods & 0x22) != 0, (s_mods & 0x11) != 0, out) : 0;
+    if (n) {
+        type_bytes(out, n);
+    }
+}
 
 static void type_drain(void)
 {
@@ -205,7 +249,7 @@ static void storage(bool sd_card)
 static bool start(void)
 {
     const sun4c_model_info_t *m = sun4c_model_info(settings.model);
-    if (!s_mach || !s_set[0] || !s_set[1]) {
+    if (!s_mach || !s_cache_ram || !s_set[0] || !s_set[1]) {
         emu_set_message("Not enough memory for the workstation: see the log.");
         return false;
     }
@@ -213,7 +257,7 @@ static bool start(void)
         emu_set_message("No SPARCstation 1 boot PROM in the prom_ss1 partition: roms/README.md.");
         return false;
     }
-    sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .log = machine_log,
+    sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .cache_ram = s_cache_ram, .log = machine_log,
                            .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time };
     if (!sun4c_memory_sets(settings.ram_mb, cfg.set_mb)) {
         emu_set_message("No such memory on this model.");
@@ -230,6 +274,7 @@ static bool start(void)
         }
     }
     nvram_load();
+    term_init(&s_term, 1152, 900, 0xC618, 0x0000);
     sun4c_init(s_mach, &cfg);
     s_frame_rem = 0;
     s_running = true;
@@ -254,10 +299,12 @@ static void run_frame(void)
     uint64_t clocks = (hz + s_frame_rem) / 66;
     s_frame_rem = (hz + s_frame_rem) % 66;
     type_drain();
-    sun4c_run(s_mach, s_mach->cpu.clk + clocks);
+    sun4c_run(s_mach, sparc_clk(&s_mach->cpu) + clocks);
 }
 
-/* The SPARCstation 1's usual screen, 1152 x 900: black (no framebuffer yet) */
+/* The SPARCstation 1's usual screen, 1152 x 900: the terminal on ttya (no
+ * framebuffer yet), its 80 x 34 cells where the Sun console's text would be
+ */
 static void screen_mode(emu_screen_t *mode)
 {
     mode->width = 1152;
@@ -267,13 +314,12 @@ static void screen_mode(emu_screen_t *mode)
 
 static uint32_t screen_signature(void)
 {
-    return 0;
+    return term_signature(&s_term);
 }
 
 static void render_line(int y, uint16_t *dst)
 {
-    (void)y;
-    memset(dst, 0, 1152 * sizeof(uint16_t));
+    term_render_line(&s_term, y, dst);
 }
 
 /* ---- Setup screen choices: Model (the SPARCstation 1), Memory ---- */
@@ -436,6 +482,7 @@ static const emu_machine_t machine = {
     .screen_mode = screen_mode,
     .screen_signature = screen_signature,
     .render_line = render_line,
+    .hid_key = hid_key,
     .choices = choices,
     .choice_count = CHOICES,
     .choice_names = choice_names,

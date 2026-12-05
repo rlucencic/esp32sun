@@ -61,7 +61,7 @@ shim_t *shim_new(int nwindows, int v8)
 
 void shim_set_window_reg(shim_t *t, int window, int r, uint32_t v)
 {
-    t->cpu.w[window * 16 + r] = v;  /* r 0-7 outs, 8-15 locals */
+    sparc_set_window_reg(&t->cpu, window, r, v);  /* r 0-7 outs, 8-15 locals */
 }
 
 void shim_set_reg(shim_t *t, int r, uint32_t v) { sparc_set_reg(&t->cpu, r, v); }
@@ -79,7 +79,7 @@ uint32_t shim_get_pc(shim_t *t) { return t->cpu.pc; }
 uint32_t shim_get_npc(shim_t *t) { return t->cpu.npc; }
 int shim_error_mode(shim_t *t) { return t->cpu.error_mode; }
 void shim_set_irl(shim_t *t, int level) { sparc_set_irl(&t->cpu, level); }
-uint64_t shim_clk(shim_t *t) { return t->cpu.clk; }
+uint64_t shim_clk(shim_t *t) { return sparc_clk(&t->cpu); }
 uint8_t *shim_mem(shim_t *t) { return t->mem; }
 
 /* One instruction; the trap it took (its tt), else -1 */
@@ -92,7 +92,7 @@ int shim_step(shim_t *t)
 
 uint64_t shim_run(shim_t *t, uint64_t clocks)
 {
-    return sparc_run(&t->cpu, t->cpu.clk + clocks);
+    return sparc_run(&t->cpu, sparc_clk(&t->cpu) + clocks);
 }
 
 const char *shim_disasm(uint32_t insn, uint32_t pc)

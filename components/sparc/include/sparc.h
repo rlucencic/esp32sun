@@ -69,15 +69,27 @@ typedef struct {
      * then a write)
      */
     int (*ldstub)(void *ctx, int asi, uint32_t addr, uint32_t *value);
+    /* Optional, for speed: the host memory of the 4 KB page an instruction
+     * fetch at addr just found (big-endian bytes; NULL: none). The CPU then
+     * fetches from that page without a call until the machine says its
+     * mappings changed (sparc_flush_fetch()).
+     */
+    const uint8_t *(*fetch_page)(void *ctx, int asi, uint32_t addr);
 } sparc_bus_t;
 
 typedef struct sparc {
-    /* the current window's registers: r[0..31] through rp (rp[0] reads a
-       constant 0, writes to %g0 dropped) */
-    uint32_t *rp[32];
+    /* the current window's registers, flat: r[0] 0 (writes to %g0 dropped),
+       the globals, then outs, locals, ins (copied to and from w[] as CWP
+       changes) */
+    uint32_t r[32];
     uint32_t pc, npc;
-    uint64_t clk;                       /* the CPU's clocks since the reset */
-    uint64_t until;                     /* sparc_run()'s end (sparc_end_run() makes it now) */
+    /* Time: the CPU's clocks since power-on are clk_base + run_len - budget
+       (sparc_clk()); a run counts its budget down to its end */
+    uint64_t clk_base;
+    int32_t budget, run_len;
+    /* the code page fetched from (bus.fetch_page): its tag (address | S; 2: none), memory */
+    uint32_t ftag;
+    const uint8_t *fpage;
 
     /* PSR, field by field */
     uint8_t icc;                        /* N Z V C as bits 3-0 */
@@ -88,9 +100,8 @@ typedef struct sparc {
     bool error_mode;                    /* a trap with traps disabled: stopped */
     uint8_t last_tt;                    /* the last trap's type (error mode's too) */
 
-    uint32_t g[8];
-    uint32_t w[SPARC_MAX_WINDOWS * 16];
-    uint32_t zero;                      /* rp[0]'s */
+    uint32_t w[SPARC_MAX_WINDOWS * 16];  /* window w's outs at 16w, locals at 16w + 8 (the current one's in r[]) */
+    uint8_t attn;                       /* error mode, a hook or an interrupt to take: step's slow checks */
 
     sparc_model_t model;
     sparc_bus_t bus;
@@ -104,22 +115,60 @@ typedef struct sparc {
 void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus);
 /* The reset trap: supervisor, traps disabled, PC 0 */
 void sparc_reset(sparc_t *s);
-/* Runs until clk reaches `until` (or error mode, or sparc_end_run()); returns
- * the instructions run
+/* Runs until the clock reaches `until` (or error mode, or sparc_end_run());
+ * returns the instructions run
  */
 uint64_t sparc_run(sparc_t *s, uint64_t until);
-/* From a bus callback: sparc_run() returns after the instruction under way
- * (a device whose next event came sooner)
+
+/* The CPU's clocks since power-on (exact inside a run too: bus callbacks) */
+static inline uint64_t sparc_clk(const sparc_t *s)
+{
+    return s->clk_base + (uint32_t)(s->run_len - s->budget);
+}
+
+/* From a bus callback: sparc_run() returns after the instruction under way */
+static inline void sparc_end_run(sparc_t *s)
+{
+    s->clk_base = sparc_clk(s);
+    s->run_len = s->budget = 0;
+}
+
+/* From a bus callback: the run ends at `until` if that's sooner (a device's
+ * next event moved closer)
  */
-static inline void sparc_end_run(sparc_t *s) { s->until = 0; }
+static inline void sparc_set_until(sparc_t *s, uint64_t until)
+{
+    uint64_t now = sparc_clk(s);
+    if (s->budget > 0 && until < now + (uint32_t)s->budget) {
+        s->clk_base = now;
+        s->run_len = s->budget = until > now ? (int32_t)(until - now) : 0;
+    }
+}
+
+/* Time passing outside the CPU (a reset's) */
+static inline void sparc_add_clk(sparc_t *s, uint32_t clocks)
+{
+    s->clk_base += clocks;
+}
+
+/* The machine's mappings changed: fetches go through the bus again */
+static inline void sparc_flush_fetch(sparc_t *s)
+{
+    s->ftag = 2;
+}
 /* One instruction (or the trap it, or an interrupt, makes) */
 void sparc_step(sparc_t *s);
 void sparc_set_irl(sparc_t *s, int level);
 
 uint32_t sparc_get_psr(const sparc_t *s);
 void sparc_set_psr(sparc_t *s, uint32_t psr);  /* (CWP's window registers follow) */
-static inline uint32_t sparc_reg(const sparc_t *s, int r) { return *s->rp[r & 31]; }
+static inline uint32_t sparc_reg(const sparc_t *s, int r) { return s->r[r & 31]; }
 void sparc_set_reg(sparc_t *s, int r, uint32_t v);
+/* Any window's register (0-7 its outs, 8-15 its locals), the current one's
+ * included (for tests and debuggers)
+ */
+uint32_t sparc_window_reg(const sparc_t *s, int window, int r);
+void sparc_set_window_reg(sparc_t *s, int window, int r, uint32_t v);
 
 /* An instruction as text (DOS DEBUG's terseness, the assembler's syntax):
  * at pc (for branch targets), into buf; returns buf

@@ -74,6 +74,7 @@ uint32_t sun4c_crc32(const uint8_t *data, size_t size);
 /* ---- The machine ---- */
 
 #define SUN4C_RAM_BYTES     (64u << 20)     /* the four sets' windows, all full */
+#define SUN4C_CACHE_RAM_BYTES   (4096u * 4 + 65536u)
 
 /* The memory a size in MB is made of (sets of four 1 MB or 4 MB SIMMs,
  * filled in address order: which slots are which set is an open question,
@@ -84,6 +85,11 @@ bool sun4c_memory_sets(unsigned mb, uint8_t set_mb[4]);
 typedef struct {
     sun4c_model_t model;
     uint8_t set_mb[4];              /* each set: 0 (empty), 4 or 16 */
+    /* The cache's tag and data RAMs as control space shows them
+     * (SUN4C_CACHE_RAM_BYTES; the PROM's cache tests write and read them):
+     * apart from the machine, which the board keeps in internal RAM
+     */
+    uint8_t *cache_ram;
     uint8_t *set_ram[4];            /* each set's memory (set_mb MB, the machine's byte order: big-endian) */
     const uint8_t *prom;            /* the boot PROM (the model's prom_bytes) */
     /* Messages (an absent device's first access, resets): NULL none */
@@ -162,8 +168,8 @@ typedef struct sun4c {
     am7990_t lance;                 /* the LANCE Ethernet controller (0xF8C00000) */
     /* Type 1 accesses (as 0xFxxxxxxx) logged between these: 0 none */
     uint32_t io_trace_lo, io_trace_hi;
-    uint32_t cache_tag[4096];
-    uint8_t cache_data[65536];
+    uint32_t *cache_tag;            /* cfg.cache_ram's 4096 tags ... */
+    uint8_t *cache_data;            /* ... then its 64 KB of data */
     uint64_t resets;
 } sun4c_t;
 

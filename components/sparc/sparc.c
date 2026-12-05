@@ -8,7 +8,7 @@
  * slot. Traps are precise: an instruction that traps changes nothing but
  * what the trap does. The register windows: window w's outs at w[16w],
  * its locals at w[16w + 8], its ins the outs of window w + 1 (mod
- * NWINDOWS); rp[] points at the current window's (rebuilt when CWP
+ * NWINDOWS); the current window's 24 kept flat in r[] (copied as CWP
  * changes).
  *
  * Not here yet: the FPU (EF can't be set: every FP instruction traps
@@ -28,39 +28,76 @@ enum { CLK_LOAD = 2, CLK_STORE = 3, CLK_LDD = 3, CLK_STD = 4, CLK_ATOMIC = 4, CL
 
 enum { ICC_C = 1, ICC_V = 2, ICC_Z = 4, ICC_N = 8 };
 
-static void rebuild_windows(sparc_t *s)
+/* The current window's 24 registers from w[] into r[] (CWP's), or back */
+static void load_window(sparc_t *s)
 {
-    const int n = s->model.nwindows;
-    uint32_t *outs = &s->w[s->cwp * 16];
-    uint32_t *ins = &s->w[((s->cwp + 1) % n) * 16];
-    s->rp[0] = &s->zero;
-    for (int i = 1; i < 8; i++) {
-        s->rp[i] = &s->g[i];
-    }
-    for (int i = 0; i < 8; i++) {
-        s->rp[8 + i] = &outs[i];
-        s->rp[16 + i] = &outs[8 + i];
-        s->rp[24 + i] = &ins[i];
-    }
-    s->zero = 0;
+    const uint32_t *outs = &s->w[s->cwp * 16];
+    memcpy(&s->r[8], outs, 16 * sizeof(uint32_t));
+    memcpy(&s->r[24], &s->w[((s->cwp + 1) % s->model.nwindows) * 16], 8 * sizeof(uint32_t));
+}
+
+static void store_window(sparc_t *s)
+{
+    memcpy(&s->w[s->cwp * 16], &s->r[8], 16 * sizeof(uint32_t));
+    memcpy(&s->w[((s->cwp + 1) % s->model.nwindows) * 16], &s->r[24], 8 * sizeof(uint32_t));
+}
+
+static void set_cwp(sparc_t *s, uint8_t cwp)
+{
+    store_window(s);
+    s->cwp = cwp;
+    load_window(s);
+}
+
+/* The slow checks step makes before an instruction: wanted? */
+static inline void update_attn(sparc_t *s)
+{
+    s->attn = s->error_mode || s->hook || (s->et && s->irl && (s->irl == 15 || s->irl > s->pil));
 }
 
 void sparc_set_reg(sparc_t *s, int r, uint32_t v)
 {
     if (r & 31) {
-        *s->rp[r & 31] = v;
+        s->r[r & 31] = v;
+    }
+}
+
+uint32_t sparc_window_reg(const sparc_t *s, int window, int r)
+{
+    const int n = s->model.nwindows;
+    window %= n;
+    r &= 15;
+    if (window == s->cwp) {
+        return s->r[8 + r];
+    }
+    if (r < 8 && window == (s->cwp + 1) % n) {
+        return s->r[24 + r];
+    }
+    return s->w[window * 16 + r];
+}
+
+void sparc_set_window_reg(sparc_t *s, int window, int r, uint32_t v)
+{
+    const int n = s->model.nwindows;
+    window %= n;
+    r &= 15;
+    s->w[window * 16 + r] = v;
+    if (window == s->cwp) {
+        s->r[8 + r] = v;
+    } else if (r < 8 && window == (s->cwp + 1) % n) {
+        s->r[24 + r] = v;
     }
 }
 
 static inline uint32_t R(const sparc_t *s, int r)
 {
-    return *s->rp[r];
+    return s->r[r];
 }
 
 static inline void W(sparc_t *s, int r, uint32_t v)
 {
     if (r) {
-        *s->rp[r] = v;
+        s->r[r] = v;
     }
 }
 
@@ -80,8 +117,8 @@ void sparc_set_psr(sparc_t *s, uint32_t psr)
     s->s = (psr >> 7) & 1;
     s->ps = (psr >> 6) & 1;
     s->et = (psr >> 5) & 1;
-    s->cwp = (uint8_t)((psr & 31) % s->model.nwindows);
-    rebuild_windows(s);
+    set_cwp(s, (uint8_t)((psr & 31) % s->model.nwindows));
+    update_attn(s);
 }
 
 void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus)
@@ -92,7 +129,8 @@ void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus)
         s->model.nwindows = 8;
     }
     s->bus = *bus;
-    rebuild_windows(s);
+    s->ftag = 2;
+    load_window(s);
 }
 
 void sparc_reset(sparc_t *s)
@@ -105,12 +143,13 @@ void sparc_reset(sparc_t *s)
     s->last_tt = SPARC_TT_RESET;
     s->tbr &= ~0xFF0u;
     s->irl = 0;
-    rebuild_windows(s);
+    update_attn(s);
 }
 
 void sparc_set_irl(sparc_t *s, int level)
 {
     s->irl = (uint8_t)(level & 15);
+    update_attn(s);
 }
 
 /* ---- Traps ---- */
@@ -122,18 +161,20 @@ static void trap(sparc_t *s, int tt)
     s->tbr = (s->tbr & ~0xFF0u) | (uint32_t)(tt & 0xFF) << 4;
     if (!s->et) {
         s->error_mode = true;           /* (the machine's watchdog resets it) */
+        s->attn = 1;
+        sparc_end_run(s);
         return;
     }
     s->et = 0;
     s->ps = s->s;
     s->s = 1;
-    s->cwp = (uint8_t)((s->cwp + s->model.nwindows - 1) % s->model.nwindows);
-    rebuild_windows(s);
+    set_cwp(s, (uint8_t)((s->cwp + s->model.nwindows - 1) % s->model.nwindows));
+    update_attn(s);
     W(s, 17, s->pc);
     W(s, 18, s->npc);
     s->pc = s->tbr;
     s->npc = s->tbr + 4;
-    s->clk += CLK_TRAP;
+    s->budget -= CLK_TRAP;
 }
 
 /* ---- Condition codes ---- */
@@ -192,7 +233,7 @@ static inline void branch(sparc_t *s, bool taken, bool annul, bool always, uint3
         if (annul && always) {
             s->pc = target;             /* BA,a: the delay slot skipped */
             s->npc = target + 4;
-            s->clk++;
+            s->budget--;
         } else {
             s->pc = s->npc;
             s->npc = target;
@@ -200,11 +241,11 @@ static inline void branch(sparc_t *s, bool taken, bool annul, bool always, uint3
     } else if (annul) {
         s->pc = s->npc + 4;             /* not taken with a: the delay slot skipped */
         s->npc += 8;
-        s->clk++;                       /* (its second cycle) */
+        s->budget--;                       /* (its second cycle) */
     } else {
         s->pc = s->npc;
         s->npc += 4;
-        s->clk++;                       /* (its second cycle) */
+        s->budget--;                       /* (its second cycle) */
     }
 }
 
@@ -421,7 +462,7 @@ static void control(sparc_t *s, uint32_t insn)
         W(s, rd, s->pc);
         s->pc = s->npc;
         s->npc = target;
-        s->clk += CLK_JMPL - 1;
+        s->budget -= CLK_JMPL - 1;
         return;
     }
     case 0x39: {                                                /* RETT */
@@ -446,10 +487,10 @@ static void control(sparc_t *s, uint32_t insn)
         s->et = 1;
         s->pc = s->npc;
         s->npc = target;
-        s->cwp = new_cwp;
         s->s = s->ps;
-        rebuild_windows(s);
-        s->clk += CLK_JMPL - 1;
+        set_cwp(s, new_cwp);
+        update_attn(s);
+        s->budget -= CLK_JMPL - 1;
         return;
     }
     case 0x3A: {                                                /* Ticc */
@@ -468,8 +509,7 @@ static void control(sparc_t *s, uint32_t insn)
             return;
         }
         uint32_t r = a + b;                                     /* (the old window's registers) */
-        s->cwp = new_cwp;
-        rebuild_windows(s);
+        set_cwp(s, new_cwp);
         W(s, rd, r);
         break;
     }
@@ -509,18 +549,18 @@ static void memory(sparc_t *s, uint32_t insn)
         if (addr & 3) { trap(s, SPARC_TT_ALIGN); return; }
         if (s->bus.read(s->bus.ctx, asi, addr, 4, &v)) { trap(s, SPARC_TT_DATA_ACCESS); return; }
         W(s, rd, v);
-        s->clk += CLK_LOAD - 1;
+        s->budget -= CLK_LOAD - 1;
         break;
     case 0x01: case 0x09:                                       /* LDUB, LDSB */
         if (s->bus.read(s->bus.ctx, asi, addr, 1, &v)) { trap(s, SPARC_TT_DATA_ACCESS); return; }
         W(s, rd, (op3 & 0x08) ? (uint32_t)(int8_t)v : (v & 0xFF));
-        s->clk += CLK_LOAD - 1;
+        s->budget -= CLK_LOAD - 1;
         break;
     case 0x02: case 0x0A:                                       /* LDUH, LDSH */
         if (addr & 1) { trap(s, SPARC_TT_ALIGN); return; }
         if (s->bus.read(s->bus.ctx, asi, addr, 2, &v)) { trap(s, SPARC_TT_DATA_ACCESS); return; }
         W(s, rd, (op3 & 0x08) ? (uint32_t)(int16_t)v : (v & 0xFFFF));
-        s->clk += CLK_LOAD - 1;
+        s->budget -= CLK_LOAD - 1;
         break;
     case 0x03:                                                  /* LDD */
         if (addr & 7) { trap(s, SPARC_TT_ALIGN); return; }
@@ -530,21 +570,21 @@ static void memory(sparc_t *s, uint32_t insn)
         }
         W(s, rd & ~1, v);
         W(s, rd | 1, v2);
-        s->clk += CLK_LDD - 1;
+        s->budget -= CLK_LDD - 1;
         break;
     case 0x04:                                                  /* ST */
         if (addr & 3) { trap(s, SPARC_TT_ALIGN); return; }
         if (s->bus.write(s->bus.ctx, asi, addr, 4, R(s, rd))) { trap(s, SPARC_TT_DATA_ACCESS); return; }
-        s->clk += CLK_STORE - 1;
+        s->budget -= CLK_STORE - 1;
         break;
     case 0x05:                                                  /* STB */
         if (s->bus.write(s->bus.ctx, asi, addr, 1, R(s, rd) & 0xFF)) { trap(s, SPARC_TT_DATA_ACCESS); return; }
-        s->clk += CLK_STORE - 1;
+        s->budget -= CLK_STORE - 1;
         break;
     case 0x06:                                                  /* STH */
         if (addr & 1) { trap(s, SPARC_TT_ALIGN); return; }
         if (s->bus.write(s->bus.ctx, asi, addr, 2, R(s, rd) & 0xFFFF)) { trap(s, SPARC_TT_DATA_ACCESS); return; }
-        s->clk += CLK_STORE - 1;
+        s->budget -= CLK_STORE - 1;
         break;
     case 0x07:                                                  /* STD */
         if (addr & 7) { trap(s, SPARC_TT_ALIGN); return; }
@@ -553,7 +593,7 @@ static void memory(sparc_t *s, uint32_t insn)
             trap(s, SPARC_TT_DATA_ACCESS);
             return;
         }
-        s->clk += CLK_STD - 1;
+        s->budget -= CLK_STD - 1;
         break;
     case 0x0D:                                                  /* LDSTUB */
         if (s->bus.ldstub) {
@@ -563,7 +603,7 @@ static void memory(sparc_t *s, uint32_t insn)
             return;
         }
         W(s, rd, v & 0xFF);
-        s->clk += CLK_ATOMIC - 1;
+        s->budget -= CLK_ATOMIC - 1;
         break;
     case 0x0F:                                                  /* SWAP (V8) */
         if (!s->model.v8) { trap(s, SPARC_TT_ILLEGAL); return; }
@@ -573,7 +613,7 @@ static void memory(sparc_t *s, uint32_t insn)
             return;
         }
         W(s, rd, v);
-        s->clk += CLK_ATOMIC - 1;
+        s->budget -= CLK_ATOMIC - 1;
         break;
     default:
         trap(s, SPARC_TT_ILLEGAL);
@@ -582,25 +622,51 @@ static void memory(sparc_t *s, uint32_t insn)
     next(s);
 }
 
-void sparc_step(sparc_t *s)
+/* An instruction from the code page the last fetch found, or through the
+ * bus (and the page noted for the next ones); false: the fetch failed
+ */
+static inline bool fetch(sparc_t *s, uint32_t *insn)
 {
-    if (s->error_mode) {
-        return;
+    const uint32_t tag = (s->pc & ~0xFFFu) | s->s;
+    if (s->ftag == tag) {
+        /* (bytes and shifts: the P4's RISC-V has no byte swap, __builtin_bswap32
+           is a call into its ROM) */
+        const uint8_t *p = s->fpage + (s->pc & 0xFFF);
+        *insn = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        return true;
     }
-    if (s->et && s->irl && (s->irl == 15 || s->irl > s->pil)) {
-        trap(s, SPARC_TT_INTERRUPT + s->irl);
-        return;
+    const int asi = s->s ? SPARC_ASI_SUPER_INSN : SPARC_ASI_USER_INSN;
+    if (s->bus.fetch(s->bus.ctx, asi, s->pc, insn)) {
+        return false;
     }
-    if (s->hook) {
-        s->hook(s);
+    if (s->bus.fetch_page) {
+        s->fpage = s->bus.fetch_page(s->bus.ctx, asi, s->pc);
+        s->ftag = s->fpage ? tag : 2;
+    }
+    return true;
+}
+
+/* One instruction (or a trap): 1 if an instruction ran */
+static inline __attribute__((always_inline)) int step(sparc_t *s)
+{
+    if (s->attn) {
+        if (s->error_mode) {
+            return 0;
+        }
+        if (s->et && s->irl && (s->irl == 15 || s->irl > s->pil)) {
+            trap(s, SPARC_TT_INTERRUPT + s->irl);
+            return 0;
+        }
+        if (s->hook) {
+            s->hook(s);
+        }
     }
     uint32_t insn;
-    if (s->bus.fetch(s->bus.ctx, s->s ? SPARC_ASI_SUPER_INSN : SPARC_ASI_USER_INSN, s->pc, &insn)) {
+    if (!fetch(s, &insn)) {
         trap(s, SPARC_TT_INSN_ACCESS);
-        return;
+        return 0;
     }
-    s->insns++;
-    s->clk++;
+    s->budget--;
     switch (insn >> 30) {
     case 0: {                                                   /* SETHI, branches, UNIMP */
         const int op2 = (insn >> 22) & 7;
@@ -659,14 +725,30 @@ void sparc_step(sparc_t *s)
         memory(s, insn);
         break;
     }
+    return 1;
+}
+
+void sparc_step(sparc_t *s)
+{
+    update_attn(s);                     /* (a hook set since) */
+    s->insns += (uint64_t)step(s);
+    s->clk_base = sparc_clk(s);
+    s->run_len = s->budget = 0;
 }
 
 uint64_t sparc_run(sparc_t *s, uint64_t until)
 {
-    uint64_t before = s->insns;
-    s->until = until;
-    while (s->clk < s->until && !s->error_mode) {
-        sparc_step(s);
+    uint64_t now = sparc_clk(s);
+    uint64_t len = until > now ? until - now : 0;
+    s->clk_base = now;
+    s->run_len = s->budget = (int32_t)(len > 0x40000000u ? 0x40000000u : len);
+    update_attn(s);
+    uint32_t n = 0;
+    while (s->budget > 0) {
+        n += (uint32_t)step(s);
     }
-    return s->insns - before;
+    s->clk_base = sparc_clk(s);
+    s->run_len = s->budget = 0;
+    s->insns += n;
+    return n;
 }

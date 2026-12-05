@@ -13,6 +13,7 @@
 
 static sun4c_t s_m;
 static uint8_t s_prom[128 * 1024];
+static uint8_t s_cache_ram[SUN4C_CACHE_RAM_BYTES];
 static int s_failed, s_checks;
 
 static void check(bool ok, const char *what)
@@ -50,7 +51,8 @@ static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
     fclose(f);
     (void)n;
     memset(ram, 0, SUN4C_RAM_BYTES);
-    sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .log = quiet };
+    memset(s_cache_ram, 0, sizeof(s_cache_ram));
+    sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = quiet };
     for (int i = 0; i < 4; i++) {
         cfg.set_ram[i] = ram + ((size_t)i << 24);
     }
@@ -58,7 +60,7 @@ static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
     sun4c_init(&s_m, &cfg);
     s_m.hold_error = true;
     uint64_t end = 50ull * 1000 * s_m.clk_us;
-    while (s_m.cpu.clk < end) {
+    while (sparc_clk(&s_m.cpu) < end) {
         sun4c_run(&s_m, end);
         if (s_m.cpu.error_mode && s_m.cpu.last_tt == 0x85) {
             sun4c_reset(&s_m, SUN4C_RESET_WATCHDOG);
@@ -86,7 +88,7 @@ static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
         return false;
     }
     printf("%-6s %u checks, %llu instructions, %.1f us\n", name, (unsigned)checks, (unsigned long long)c->insns,
-           (double)c->clk / s_m.clk_us);
+           (double)sparc_clk(c) / s_m.clk_us);
     return true;
 }
 

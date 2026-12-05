@@ -24,6 +24,7 @@
 static sun4c_t s_m;
 static uint8_t *s_ram;
 static uint8_t s_nvram[2048];
+static uint8_t s_cache_ram[SUN4C_CACHE_RAM_BYTES];
 static uint8_t s_prom[512 * 1024];
 
 static long s_trace_from, s_trace_n;
@@ -79,13 +80,13 @@ static void parse_type(const char *spec)
 static int64_t host_time(void *ctx)
 {
     (void)ctx;
-    return 1796342400 + (int64_t)(s_m.cpu.clk / s_m.info->cpu_hz);
+    return 1796342400 + (int64_t)(sparc_clk(&s_m.cpu) / s_m.info->cpu_hz);
 }
 
 static void logger(void *ctx, const char *text)
 {
     (void)ctx;
-    fprintf(stderr, "[%10.3f ms] %s\n", (double)s_m.cpu.clk / s_m.clk_us / 1000.0, text);
+    fprintf(stderr, "[%10.3f ms] %s\n", (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0, text);
 }
 
 static uint32_t insn_at(uint32_t pc)
@@ -138,7 +139,7 @@ static void state(void)
            s_m.sysen, s_m.mmu.ctx, (unsigned)s_m.ser, (unsigned)s_m.sevar, s_m.intreg, c->irl,
            (unsigned long long)s_m.resets);
     printf("%llu instructions, %llu traps, %.3f ms\n", (unsigned long long)c->insns, (unsigned long long)c->traps,
-           (double)c->clk / s_m.clk_us / 1000.0);
+           (double)sparc_clk(c) / s_m.clk_us / 1000.0);
 }
 
 static void ring(void)
@@ -177,7 +178,7 @@ int main(int argc, char **argv)
     s_stop_error = getenv("SUN_STOP_ERROR") != NULL;
     parse_type(getenv("SUN_TYPE"));
 
-    sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .log = logger, .serial_tx = serial_tx,
+    sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = logger, .serial_tx = serial_tx,
                            .nvram = s_nvram, .time_now = host_time };
     /* a new NVRAM each run (an ID PROM for tests: 08:00:20:C0:FF:EE, serial 1) */
     sun4c_nvram_new(s_nvram, SUN4C_SS1, (const uint8_t[]){ 0x08, 0x00, 0x20, 0xC0, 0xFF, 0xEE }, 1796342400, 1);
@@ -205,15 +206,15 @@ int main(int argc, char **argv)
 
     uint64_t end = (uint64_t)(ms * 1000.0 * s_m.clk_us);
     s_m.hold_error = s_stop_error;
-    while (s_m.cpu.clk < end && !s_stopped && !s_m.cpu.error_mode) {
+    while (sparc_clk(&s_m.cpu) < end && !s_stopped && !s_m.cpu.error_mode) {
         uint64_t to = end;
         if (s_type_next < s_type_n) {
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
-            if (at <= s_m.cpu.clk) {
+            if (at <= sparc_clk(&s_m.cpu)) {
                 for (const char *t = s_type[s_type_next].text; *t; t++) {
                     if (*t == '\001') {
                         sun4c_serial_break(&s_m, SUN4C_TTYA, true);
-                        sun4c_run(&s_m, s_m.cpu.clk + 10000 * s_m.clk_us);
+                        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 10000 * s_m.clk_us);
                         sun4c_serial_break(&s_m, SUN4C_TTYA, false);
                     } else {
                         sun4c_serial_input(&s_m, SUN4C_TTYA, (uint8_t)*t);

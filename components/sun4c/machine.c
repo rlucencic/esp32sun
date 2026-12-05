@@ -131,7 +131,7 @@ static void counter_plan(sun4c_t *m, sun4c_counter_t *c)
 
 static uint32_t counter_value(const sun4c_t *m, const sun4c_counter_t *c)
 {
-    return (c->base_val + (uint32_t)((m->cpu.clk - c->base_clk) / m->clk_us)) & (COUNT_WRAP - 1);
+    return (c->base_val + (uint32_t)((sparc_clk(&m->cpu) - c->base_clk) / m->clk_us)) & (COUNT_WRAP - 1);
 }
 
 static void plan_events(sun4c_t *m)
@@ -153,23 +153,23 @@ static void plan_events(sun4c_t *m)
 static void events(sun4c_t *m)
 {
     for (int i = 0; i < 2; i++) {
-        if (z8530_next_event(&m->scc[i]) <= m->cpu.clk) {
-            z8530_sync(&m->scc[i], m->cpu.clk);
+        if (z8530_next_event(&m->scc[i]) <= sparc_clk(&m->cpu)) {
+            z8530_sync(&m->scc[i], sparc_clk(&m->cpu));
         }
     }
-    if (i82072_next_event(&m->fdc) <= m->cpu.clk) {
-        i82072_sync(&m->fdc, m->cpu.clk);
+    if (i82072_next_event(&m->fdc) <= sparc_clk(&m->cpu)) {
+        i82072_sync(&m->fdc, sparc_clk(&m->cpu));
     }
-    if (ncr53c90_next_event(&m->esp) <= m->cpu.clk) {
-        ncr53c90_sync(&m->esp, m->cpu.clk);
+    if (ncr53c90_next_event(&m->esp) <= sparc_clk(&m->cpu)) {
+        ncr53c90_sync(&m->esp, sparc_clk(&m->cpu));
     }
-    if (am7990_next_event(&m->lance) <= m->cpu.clk) {
-        am7990_sync(&m->lance, m->cpu.clk);
+    if (am7990_next_event(&m->lance) <= sparc_clk(&m->cpu)) {
+        am7990_sync(&m->lance, sparc_clk(&m->cpu));
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
         sun4c_counter_t *c = &m->counter[i];
-        while (m->cpu.clk >= c->next) {
+        while (sparc_clk(&m->cpu) >= c->next) {
             c->base_clk = c->next;
             c->base_val = c->limit ? 1 : 0;
             c->reached = true;
@@ -187,14 +187,12 @@ static void events(sun4c_t *m)
 static void soon(sun4c_t *m)
 {
     plan_events(m);
-    if (m->next_event < m->cpu.until) {
-        m->cpu.until = m->next_event;
-    }
+    sparc_set_until(&m->cpu, m->next_event);
 }
 
 static void counter_restart(sun4c_t *m, sun4c_counter_t *c, uint32_t value)
 {
-    c->base_clk = m->cpu.clk;
+    c->base_clk = sparc_clk(&m->cpu);
     c->base_val = value & (COUNT_WRAP - 1);
     counter_plan(m, c);
     soon(m);
@@ -234,14 +232,14 @@ static void counters_write(sun4c_t *m, uint32_t pa, uint32_t v)
 
 static uint32_t scc_read(sun4c_t *m, int which, uint32_t a, int size)
 {
-    uint8_t v = z8530_read(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, m->cpu.clk);
+    uint8_t v = z8530_read(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, sparc_clk(&m->cpu));
     soon(m);
     return byte_lanes(v, size);
 }
 
 static void scc_write(sun4c_t *m, int which, uint32_t a, int size, uint32_t v)
 {
-    z8530_write(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, (uint8_t)v, m->cpu.clk);
+    z8530_write(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, (uint8_t)v, sparc_clk(&m->cpu));
     soon(m);
 }
 
@@ -275,7 +273,7 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
 {
     z8530_t *s = &m->scc[line == SUN4C_TTYA || line == SUN4C_TTYB ? 1 : 0];
     int ch = line == SUN4C_TTYA || line == SUN4C_KEYBOARD ? Z8530_A : Z8530_B;
-    bool ok = z8530_receive(s, ch, byte, m->cpu.clk);
+    bool ok = z8530_receive(s, ch, byte, sparc_clk(&m->cpu));
     plan_events(m);
     return ok;
 }
@@ -284,7 +282,7 @@ void sun4c_serial_break(sun4c_t *m, int line, bool on)
 {
     z8530_t *s = &m->scc[line == SUN4C_TTYA || line == SUN4C_TTYB ? 1 : 0];
     int ch = line == SUN4C_TTYA || line == SUN4C_KEYBOARD ? Z8530_A : Z8530_B;
-    z8530_set_lines(s, ch, true, true, on, m->cpu.clk);     /* (DCD and CTS stay asserted) */
+    z8530_set_lines(s, ch, true, true, on, sparc_clk(&m->cpu));     /* (DCD and CTS stay asserted) */
     plan_events(m);
 }
 
@@ -423,7 +421,7 @@ static void dma_irq(void *ctx, bool on)
 static void dma_device_reset(void *ctx, bool on)
 {
     sun4c_t *m = ctx;
-    ncr53c90_reset_pin(&m->esp, on, m->cpu.clk);
+    ncr53c90_reset_pin(&m->esp, on, sparc_clk(&m->cpu));
 }
 
 static void esp_irq(void *ctx, bool on)
@@ -474,15 +472,15 @@ static unsigned sbus0_read(sun4c_t *m, uint32_t pa, int size, uint32_t *v)
         *v = lanes_get(s4dma_read(&m->dma, (pa >> 2) & 3), pa, size);
         return 0;
     case 2:
-        *v = byte_lanes(ncr53c90_read(&m->esp, (pa >> 2) & 15, m->cpu.clk), size);
+        *v = byte_lanes(ncr53c90_read(&m->esp, (pa >> 2) & 15, sparc_clk(&m->cpu)), size);
         soon(m);
         return 0;
     default:                                            /* the LANCE: RDP at +0, RAP at +2 */
         if (size == 4) {
-            uint32_t rdp = am7990_read(&m->lance, 0, m->cpu.clk);
-            *v = rdp << 16 | am7990_read(&m->lance, 1, m->cpu.clk);
+            uint32_t rdp = am7990_read(&m->lance, 0, sparc_clk(&m->cpu));
+            *v = rdp << 16 | am7990_read(&m->lance, 1, sparc_clk(&m->cpu));
         } else {
-            uint16_t r = am7990_read(&m->lance, (pa >> 1) & 1, m->cpu.clk);
+            uint16_t r = am7990_read(&m->lance, (pa >> 1) & 1, sparc_clk(&m->cpu));
             *v = size == 2 ? r : (uint32_t)(pa & 1 ? r & 0xFF : r >> 8);
         }
         soon(m);
@@ -501,21 +499,21 @@ static unsigned sbus0_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
         return 0;
     }
     case 2:
-        ncr53c90_write(&m->esp, (pa >> 2) & 15, (uint8_t)v, m->cpu.clk);
+        ncr53c90_write(&m->esp, (pa >> 2) & 15, (uint8_t)v, sparc_clk(&m->cpu));
         soon(m);
         return 0;
     default:
         if (size == 4) {                                /* (RDP, then RAP) */
-            am7990_write(&m->lance, 0, (uint16_t)(v >> 16), m->cpu.clk);
-            am7990_write(&m->lance, 1, (uint16_t)v, m->cpu.clk);
+            am7990_write(&m->lance, 0, (uint16_t)(v >> 16), sparc_clk(&m->cpu));
+            am7990_write(&m->lance, 1, (uint16_t)v, sparc_clk(&m->cpu));
         } else {
             int adr = (pa >> 1) & 1;
             uint16_t r = (uint16_t)v;
             if (size == 1) {                            /* a byte: the halfword's other byte kept */
-                uint16_t old = am7990_read(&m->lance, adr, m->cpu.clk);
+                uint16_t old = am7990_read(&m->lance, adr, sparc_clk(&m->cpu));
                 r = pa & 1 ? (uint16_t)((old & 0xFF00) | (v & 0xFF)) : (uint16_t)((old & 0x00FF) | (v & 0xFF) << 8);
             }
-            am7990_write(&m->lance, adr, r, m->cpu.clk);
+            am7990_write(&m->lance, adr, r, sparc_clk(&m->cpu));
         }
         soon(m);
         return 0;
@@ -580,7 +578,7 @@ static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_
             return 0;
         }
         if (((pa >> 20) & 15) == 2 && !(pa & 0x1000)) {
-            *v = byte_lanes(i82072_read(&m->fdc, pa & 1, m->cpu.clk), size);
+            *v = byte_lanes(i82072_read(&m->fdc, pa & 1, sparc_clk(&m->cpu)), size);
             soon(m);
             return 0;
         }
@@ -630,13 +628,13 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
     case 7:
         if (((pa >> 20) & 15) == 4) {
             if ((v & 0x04) && !(m->aux & 0x04)) {
-                i82072_tc(&m->fdc, m->cpu.clk);         /* the terminal count pulse */
+                i82072_tc(&m->fdc, sparc_clk(&m->cpu));         /* the terminal count pulse */
             }
             m->aux = (uint8_t)(v & 0x0F);
             return 0;
         }
         if (((pa >> 20) & 15) == 2 && !(pa & 0x1000)) {
-            i82072_write(&m->fdc, pa & 1, (uint8_t)v, m->cpu.clk);
+            i82072_write(&m->fdc, pa & 1, (uint8_t)v, sparc_clk(&m->cpu));
             soon(m);
             return 0;
         }
@@ -729,11 +727,13 @@ static unsigned system_write(sun4c_t *m, uint32_t a, int size, uint32_t v)
     case 0x3:
         m->mmu.ctx = m->cache_ctx = (uint8_t)(v & (SUN4C_CONTEXTS - 1));
         m->mmu_gen++;
+        sparc_flush_fetch(&m->cpu);
         return 0;
     case 0x4: {
         uint8_t before = m->sysen;
         m->sysen = (uint8_t)(v & 0xB4);                 /* (bit 0, diag, always 0; 6, 3, 1 reserved) */
         m->mmu_gen++;
+        sparc_flush_fetch(&m->cpu);
         if ((m->sysen & 0x04) && !(before & 0x04)) {
             m->reset_pending = true;                    /* a software reset */
             sparc_end_run(&m->cpu);
@@ -827,6 +827,17 @@ static int bus_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
     return e ? fault(m, e, addr, false) : 0;
 }
 
+/* The CPU's code page: the translation the fetch just made, if it was
+ * memory (the fetch translations' entry)
+ */
+static const uint8_t *bus_fetch_page(void *ctx, int asi, uint32_t addr)
+{
+    const sun4c_t *m = ctx;
+    const sun4c_tlb_t *t = &m->itlb[(addr >> 12) & 63];
+    uint32_t tag = (addr & ~0xFFFu) | (asi == SPARC_ASI_SUPER_INSN);
+    return t->tag == tag && t->gen == m->mmu_gen ? t->base : NULL;
+}
+
 static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
 {
     sun4c_t *m = ctx;
@@ -917,10 +928,12 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
     case 3:
         sun4c_mmu_seg_write(&m->mmu, addr, (uint8_t)v);
         m->mmu_gen++;
+        sparc_flush_fetch(&m->cpu);
         return 0;
     case 4:
         sun4c_mmu_pte_write(&m->mmu, addr, lanes_put(sun4c_mmu_pte_read(&m->mmu, addr), addr, size, v));
         m->mmu_gen++;
+        sparc_flush_fetch(&m->cpu);
         return 0;
     case 0xC: case 0xD: case 0xE:
         return 0;
@@ -958,9 +971,12 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     memset(m, 0, sizeof(*m));
     m->cfg = *cfg;
     m->info = sun4c_model_info(cfg->model);
+    m->cache_tag = (uint32_t *)(void *)cfg->cache_ram;
+    m->cache_data = cfg->cache_ram + 4096 * 4;
     m->clk_us = m->info->cpu_hz / 1000000;
     const sparc_model_t cpu = { .nwindows = 7, .impl = 0, .ver = 0, .v8 = false };    /* the MB86901 */
-    const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
+    const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write,
+                              .fetch_page = bus_fetch_page };
     sparc_init(&m->cpu, &cpu, &bus);
     /* the SCCs' PCLK: 4.9152 MHz (9600 baud x 16 at time constant 14) */
     z8530_config_t scc = { .pclk = 4915200, .time_hz = m->info->cpu_hz, .ctx = m, .tx = scc0_tx, .irq = scc0_irq };
@@ -1003,6 +1019,7 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     }
     m->sysen = 0;
     m->mmu_gen++;
+    sparc_flush_fetch(&m->cpu);
     m->intreg = 0;
     m->aux = 0x0F;
     m->memerr = 0;
@@ -1010,25 +1027,25 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     m->async_irq = false;
     memset(m->irq, 0, sizeof(m->irq));
     m->reset_pending = false;
-    z8530_reset(&m->scc[0], m->cpu.clk);
-    z8530_reset(&m->scc[1], m->cpu.clk);
-    i82072_reset(&m->fdc, m->cpu.clk);
+    z8530_reset(&m->scc[0], sparc_clk(&m->cpu));
+    z8530_reset(&m->scc[1], sparc_clk(&m->cpu));
+    i82072_reset(&m->fdc, sparc_clk(&m->cpu));
     s4dma_reset(&m->dma);
-    am7990_reset(&m->lance, m->cpu.clk);
+    am7990_reset(&m->lance, sparc_clk(&m->cpu));
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
-        m->counter[i] = (sun4c_counter_t){ .base_clk = m->cpu.clk, .base_val = 1 };
+        m->counter[i] = (sun4c_counter_t){ .base_clk = sparc_clk(&m->cpu), .base_val = 1 };
         counter_plan(m, &m->counter[i]);
     }
     plan_events(m);
     sparc_reset(&m->cpu);
-    m->cpu.clk += 16;                                   /* (a reset takes time: never none) */
+    sparc_add_clk(&m->cpu, 16);                                   /* (a reset takes time: never none) */
     m->resets++;
     update_irl(m);
 }
 
 void sun4c_run(sun4c_t *m, uint64_t until)
 {
-    while (m->cpu.clk < until) {
+    while (sparc_clk(&m->cpu) < until) {
         sparc_run(&m->cpu, until < m->next_event ? until : m->next_event);
         if (m->cpu.error_mode) {
             if (m->hold_error) {

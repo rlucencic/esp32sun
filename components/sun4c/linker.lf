@@ -1,0 +1,6 @@
+# The machine's hot paths (the CPU's bus, control and physical space, the
+# events) in internal RAM, as the CPU's (components/sparc/linker.lf)
+[mapping:sun4c]
+archive: libsun4c.a
+entries:
+    machine (noflash)

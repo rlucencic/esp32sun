@@ -2,10 +2,11 @@
 #   build/sun_host <boot PROM> [milliseconds]   (see host_main.c)
 SPARC   := ../../sparc
 SUN4C   := ..
+Z8530   := ../../../../esp32emu/components/z8530
 BUILD   := build
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include
-SRCS    := host_main.c $(wildcard $(SUN4C)/*.c) $(SPARC)/sparc.c $(SPARC)/sparc_dis.c
-HDRS    := $(wildcard $(SUN4C)/include/*.h) $(SPARC)/include/sparc.h
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include -I$(Z8530)/include
+SRCS    := host_main.c $(wildcard $(SUN4C)/*.c) $(Z8530)/z8530.c $(SPARC)/sparc.c $(SPARC)/sparc_dis.c
+HDRS    := $(wildcard $(SUN4C)/include/*.h) $(Z8530)/include/z8530.h $(SPARC)/include/sparc.h
 
 $(BUILD)/sun_host: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)

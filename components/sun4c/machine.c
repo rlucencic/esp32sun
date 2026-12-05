@@ -148,8 +148,13 @@ static void plan_events(sun4c_t *m)
     uint64_t a = am79c30_next_event(&m->audio);
     t = a < t ? a : t;
     uint64_t l = am7990_next_event(&m->lance);
-    m->next_event = l < t ? l : t;
+    t = l < t ? l : t;
+    uint64_t v = sbusfb_next_event(&m->fb);
+    m->next_event = v < t ? v : t;
 }
+
+static void kbd_flush(sun4c_t *m);
+static void mouse_pump(sun4c_t *m);
 
 /* The counters' and the SCCs' events due by now */
 static void events(sun4c_t *m)
@@ -170,6 +175,13 @@ static void events(sun4c_t *m)
     }
     if (am79c30_next_event(&m->audio) <= sparc_clk(&m->cpu)) {
         am79c30_sync(&m->audio, sparc_clk(&m->cpu));
+    }
+    if (sbusfb_next_event(&m->fb) <= sparc_clk(&m->cpu)) {
+        sbusfb_sync(&m->fb, sparc_clk(&m->cpu));
+    }
+    if (m->kbd_present) {
+        kbd_flush(m);
+        mouse_pump(m);
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
@@ -238,6 +250,9 @@ static void counters_write(sun4c_t *m, uint32_t pa, uint32_t v)
 static uint32_t scc_read(sun4c_t *m, int which, uint32_t a, int size)
 {
     uint8_t v = z8530_read(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, sparc_clk(&m->cpu));
+    if (which == 0 && m->kbd_head != m->kbd_tail) {
+        kbd_flush(m);
+    }
     soon(m);
     return byte_lanes(v, size);
 }
@@ -245,12 +260,18 @@ static uint32_t scc_read(sun4c_t *m, int which, uint32_t a, int size)
 static void scc_write(sun4c_t *m, int which, uint32_t a, int size, uint32_t v)
 {
     z8530_write(&m->scc[which], (a & 4) ? Z8530_A : Z8530_B, a & 2, (uint8_t)v, sparc_clk(&m->cpu));
+    if (which == 0 && m->kbd_head != m->kbd_tail) {
+        kbd_flush(m);
+    }
     soon(m);
 }
 
 static void scc0_tx(void *ctx, int channel, uint8_t byte)
 {
     sun4c_t *m = ctx;
+    if (channel == Z8530_A && m->kbd_present) {
+        sunkbd_command(&m->kbd, byte);                  /* (its answers wait in kbd_out: we're inside the SCC) */
+    }
     if (m->cfg.serial_tx) {
         m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_A ? SUN4C_KEYBOARD : SUN4C_MOUSE, byte);
     }
@@ -281,6 +302,65 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
     bool ok = z8530_receive(s, ch, byte, sparc_clk(&m->cpu));
     plan_events(m);
     return ok;
+}
+
+/* ---- The keyboard and the mouse (sunkbd.h) on the keyboard/mouse SCC:
+ * the keyboard's answers to the SCC's bytes wait in kbd_out until the SCC
+ * isn't in the middle of its own sync; the mouse's next packet goes when
+ * its line is free (its receiver queue empty), nothing while its receiver
+ * is off (nobody listening: the moves are lost, as on the machine) ---- */
+
+static void kbd_send(void *ctx, uint8_t byte)
+{
+    sun4c_t *m = ctx;
+    if ((uint8_t)(m->kbd_head - m->kbd_tail) < sizeof(m->kbd_out)) {
+        m->kbd_out[m->kbd_head++ % sizeof(m->kbd_out)] = byte;
+    }
+}
+
+static void kbd_flush(sun4c_t *m)
+{
+    while (m->kbd_tail != m->kbd_head &&
+           z8530_receive(&m->scc[0], Z8530_A, m->kbd_out[m->kbd_tail % sizeof(m->kbd_out)], sparc_clk(&m->cpu))) {
+        m->kbd_tail++;
+    }
+}
+
+static void mouse_send(void *ctx, uint8_t byte)
+{
+    sun4c_t *m = ctx;
+    z8530_receive(&m->scc[0], Z8530_B, byte, sparc_clk(&m->cpu));
+}
+
+static void mouse_pump(sun4c_t *m)
+{
+    const z8530_channel_t *c = &m->scc[0].ch[Z8530_B];
+    if (!m->mouse.pending) {
+        return;
+    }
+    if (!(c->wr[3] & 0x01)) {
+        sunmouse_drop(&m->mouse);
+    } else if (c->rx_head == c->rx_tail) {
+        sunmouse_send(&m->mouse);
+    }
+}
+
+void sun4c_key(sun4c_t *m, int key, bool down)
+{
+    if (m->kbd_present) {
+        sunkbd_key(&m->kbd, key, down);
+        kbd_flush(m);
+        plan_events(m);
+    }
+}
+
+void sun4c_mouse(sun4c_t *m, int dx, int dy, uint8_t buttons)
+{
+    if (m->kbd_present) {
+        sunmouse_input(&m->mouse, dx, dy, buttons);
+        mouse_pump(m);
+        plan_events(m);
+    }
 }
 
 void sun4c_serial_break(sun4c_t *m, int line, bool on)
@@ -515,6 +595,46 @@ static void lance_irq(void *ctx, bool on)
     sun4c_irq(ctx, 5, 1, on);
 }
 
+/* ---- SBus slot 3: the framebuffer card (sbusfb.h), its interrupt on SBus
+ * level 5 (the CPU's 7). Its memory read through the translation caches
+ * as RAM is (page_base()); written here, each write moving its line's key
+ * on for the screen ---- */
+
+static void fb_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 7, 1, on);
+}
+
+static unsigned sbus3_read(sun4c_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    uint32_t off = pa & 0x1FFFFFFu;
+    if (m->fb.cfg.type == SBUSFB_NONE) {
+        return absent(m, DEV_SBUS3, pa | 0xF0000000u);
+    }
+    if (sbusfb_is_vram(off)) {
+        *v = be_get(sbusfb_vram_at(&m->fb, off), size);
+    } else {
+        *v = sbusfb_read(&m->fb, off, size, sparc_clk(&m->cpu));
+    }
+    return 0;
+}
+
+static unsigned sbus3_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
+{
+    uint32_t off = pa & 0x1FFFFFFu;
+    if (m->fb.cfg.type == SBUSFB_NONE) {
+        return absent(m, DEV_SBUS3, pa | 0xF0000000u);
+    }
+    if (sbusfb_is_vram(off)) {
+        be_put(sbusfb_vram_at(&m->fb, off), size, v);
+        sbusfb_vram_written(&m->fb, off);
+    } else {
+        sbusfb_write(&m->fb, off, size, v, sparc_clk(&m->cpu));
+        soon(m);
+    }
+    return 0;
+}
+
 static unsigned sbus0_read(sun4c_t *m, uint32_t pa, int size, uint32_t *v)
 {
     switch ((pa >> 22) & 3) {
@@ -594,6 +714,9 @@ static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_
         if (((pa >> 25) & 3) == 0) {
             return sbus0_read(m, pa, size, v);
         }
+        if (((pa >> 25) & 3) == 3) {
+            return sbus3_read(m, pa, size, v);
+        }
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
     }
     switch ((pa >> 24) & 7) {
@@ -652,6 +775,9 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
     if (pa & 0x08000000u) {
         if (((pa >> 25) & 3) == 0) {
             return sbus0_write(m, pa, size, v);
+        }
+        if (((pa >> 25) & 3) == 3) {
+            return sbus3_write(m, pa, size, v);
         }
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
     }
@@ -856,6 +982,9 @@ static const uint8_t *page_base(const sun4c_t *m, int type, uint32_t pa, uint32_
     }
     if (type == 1 && ((pa >> 24) & 15) == 6) {
         return m->cfg.prom + (va & (m->info->prom_bytes - 1) & ~0xFFFu);
+    }
+    if (type == 1 && (pa >> 25) == 7 && m->fb.cfg.type != SBUSFB_NONE && sbusfb_is_vram(pa & 0x1FFFFFFu)) {
+        return sbusfb_vram_at(&m->fb, pa & 0x1FFF000u);   /* (reads only: writes take phys_write) */
     }
     return NULL;
 }
@@ -1072,6 +1201,13 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
                                  .dvma_enabled = dvma_enabled, .irq = dma_irq, .device_reset = dma_device_reset,
                                  .device_ready = dma_ready };
     s4dma_init(&m->dma, &dma);
+    const sbusfb_config_t fb = { .type = cfg->fb_type, .ctx = m, .irq = fb_irq, .time_hz = m->info->cpu_hz };
+    sbusfb_init(&m->fb, &fb, cfg->fb_ram);
+    m->kbd_present = m->fb.cfg.type != SBUSFB_NONE;
+    const sunkbd_config_t kbd = { .ctx = m, .send = kbd_send, .layout = 0 };
+    sunkbd_init(&m->kbd, &kbd);
+    const sunmouse_config_t mouse = { .ctx = m, .send = mouse_send };
+    sunmouse_init(&m->mouse, &mouse);
     sun4c_reset(m, SUN4C_RESET_POWER);
 }
 
@@ -1110,6 +1246,8 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     am79c30_reset(&m->audio, sparc_clk(&m->cpu));
     s4dma_reset(&m->dma);
     am7990_reset(&m->lance, sparc_clk(&m->cpu));
+    sbusfb_reset(&m->fb, sparc_clk(&m->cpu));
+    m->kbd_head = m->kbd_tail = 0;
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
         m->counter[i] = (sun4c_counter_t){ .base_clk = sparc_clk(&m->cpu), .base_val = 1 };
         counter_plan(m, &m->counter[i]);

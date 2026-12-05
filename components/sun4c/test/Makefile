@@ -14,7 +14,7 @@ PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/machine_test $(BUILD)/chips_test $(PROMS)
 
-CHIPS   := $(Z8530)/z8530.c $(SCSI)/scsi.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(SUN4C)/s4dma.c $(SUN4C)/ncr53c90.c $(SUN4C)/am7990.c $(SUN4C)/am79c30.c $(SUN4C)/diskcache.c $(SUN4C)/sunos.c $(SUN4C)/machine.c $(SUN4C)/sun4c.c $(SPARC)/sparc.c
+CHIPS   := $(Z8530)/z8530.c $(SCSI)/scsi.c $(SUN4C)/mk48t02.c $(SUN4C)/i82072.c $(SUN4C)/s4dma.c $(SUN4C)/ncr53c90.c $(SUN4C)/am7990.c $(SUN4C)/am79c30.c $(SUN4C)/diskcache.c $(SUN4C)/sunos.c $(SUN4C)/sbusfb.c $(SUN4C)/sunkbd.c $(SUN4C)/machine.c $(SUN4C)/sun4c.c $(SPARC)/sparc.c
 
 $(BUILD)/chips_test: chips_test.c $(CHIPS) $(HDRS)
 	@mkdir -p $(BUILD)

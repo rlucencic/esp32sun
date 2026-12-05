@@ -29,6 +29,13 @@
  *                      addresses from /vmunix on SUN_SD0's root partition: sunos.h)
  *   SUN_SCREEN         a VT100 terminal on ttya (esp32emu's term), its screen printed
  *                      at the end (curses programs: suninstall)
+ *   SUN_FB=bwtwo       a framebuffer in SBus slot 3, the Type 4 keyboard and the mouse
+ *                      plugged in: SUN_TYPE's and SUN_SCRIPT's text typed on the keyboard
+ *                      (a US layout; \B is Stop-A), the script's waits and SUN_UNTIL
+ *                      looking at the screen's text too (its last three lines with
+ *                      text, read in the console's font: the PROM's and SunOS's)
+ *   SUN_FBDUMP=<file>  the framebuffer's picture at the end (PBM)
+ *   SUN_FBTEXT         the screen's text printed at the end
  *
  * ttya's output goes to stdout as it's sent (the traces too).
  */
@@ -41,6 +48,7 @@
 #include "sun4c.h"
 #include "term.h"
 #include "sunos.h"
+#include "sunkbd.h"
 
 static sun4c_t s_m;
 static uint8_t *s_ram;
@@ -62,6 +70,7 @@ static int s_ring_n = 32;
 static char s_seen[16384];
 static int s_seen_n;
 static term_t s_term;
+static uint8_t *s_fb_ram;
 
 static void serial_tx(void *ctx, int line, uint8_t byte)
 {
@@ -159,6 +168,150 @@ static void print_screen(void)
         fputc('\n', stderr);
     }
     fprintf(stderr, "----------------\n");
+}
+
+/* ---- The framebuffer: its text read in the console's font (Gallant 12 x
+ * 22, the PROM's: term's table), the text window where the PROM 2.9's
+ * fb1-install puts 80 x 34 cells on 1152 x 900 (found on its screen: x 96,
+ * y 75) ---- */
+
+#define FB_COLS     80
+#define FB_ROWS     34
+#define FB_LEFT     96
+#define FB_TOP      75
+
+static char s_fbtext[FB_ROWS][FB_COLS + 1];
+
+static int glyph_of(int cx, int cy)
+{
+    uint16_t rows[22];
+    const uint8_t *vram = s_m.fb.vram;
+    for (int r = 0; r < 22; r++) {
+        int y = FB_TOP + cy * 22 + r, x = FB_LEFT + cx * 12;
+        uint32_t w = (uint32_t)vram[y * 144 + x / 8] << 16 | (uint32_t)vram[y * 144 + x / 8 + 1] << 8 |
+                     vram[y * 144 + x / 8 + 2];
+        rows[r] = (uint16_t)(((w << (x % 8)) >> 8) & 0xFFF0);
+    }
+    /* the nearest glyph, or its inverse (the PROM's font differs from
+     * NetBSD's Gallant in a few glyphs: f, V, /, parentheses) */
+    int best = '?', best_d = 20;
+    for (int inv = 0; inv < 2; inv++) {
+        for (int c = 0x20; c < 0x7F; c++) {
+            int d = 0;
+            for (int r = 0; r < 22 && d < best_d; r++) {
+                uint16_t g = term_gallant12x22[c * 22 + r] & 0xFFF0;
+                d += __builtin_popcount((unsigned)((inv ? (uint16_t)~g & 0xFFF0 : g) ^ rows[r]));
+            }
+            if (d < best_d) {
+                best_d = d;
+                best = c;
+            }
+        }
+    }
+    return best;
+}
+
+static void fb_read_text(void)
+{
+    for (int y = 0; y < FB_ROWS; y++) {
+        for (int x = 0; x < FB_COLS; x++) {
+            s_fbtext[y][x] = (char)glyph_of(x, y);
+        }
+        s_fbtext[y][FB_COLS] = 0;
+    }
+}
+
+/* The screen's last three lines with text in them, one string */
+static void fb_tail(char *out, size_t max)
+{
+    fb_read_text();
+    int last = FB_ROWS - 1, n = 0;
+    while (last >= 0 && strspn(s_fbtext[last], " ") == FB_COLS) {
+        last--;
+    }
+    out[0] = 0;
+    for (int y = last - 2 < 0 ? 0 : last - 2; y <= last; y++) {
+        n += snprintf(out + n, max - (size_t)n, "%s\n", s_fbtext[y]);
+    }
+}
+
+static uint32_t s_fb_seen_epoch = 0xFFFFFFFF, s_fb_seen_sum;
+
+/* Whether the screen changed since it was last looked at */
+static bool fb_changed(void)
+{
+    uint32_t sum = 0;
+    for (int y = 0; y < SBUSFB_HEIGHT; y++) {
+        sum = sum * 31 + s_m.fb.line_key[y];
+    }
+    bool changed = sum != s_fb_seen_sum || s_m.fb.epoch != s_fb_seen_epoch;
+    s_fb_seen_sum = sum;
+    s_fb_seen_epoch = s_m.fb.epoch;
+    return changed;
+}
+
+static bool fb_screen_has(const char *text)
+{
+    for (int y = 0; y < FB_ROWS; y++) {
+        if (strstr(s_fbtext[y], text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void fb_dump(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        perror(path);
+        return;
+    }
+    fprintf(f, "P4\n%d %d\n", SBUSFB_WIDTH, SBUSFB_HEIGHT);
+    fwrite(s_m.fb.vram, 1, SBUSFB_BW2_LINEBYTES * SBUSFB_HEIGHT, f);
+    fclose(f);
+}
+
+/* A character typed on the Type 4 keyboard (US): its keys pressed and
+ * released, each a byte at 1200 baud (the SCC's queue paces them); the
+ * machine runs between keys so the queue never overflows
+ */
+static const char s_us_plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\033\b\t -=[]\\\002;'`,./";
+static const char s_us_shift[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\033\b\t _+{}|\002:\"~<>?";
+
+static void kbd_type(char c)
+{
+    if (c == '\001') {                                 /* Stop-A */
+        sun4c_key(&s_m, SUNKBD_L1, true);
+        sun4c_key(&s_m, SUNKBD_A, true);
+        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 40000 * s_m.clk_us);
+        sun4c_key(&s_m, SUNKBD_A, false);
+        sun4c_key(&s_m, SUNKBD_L1, false);
+        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 40000 * s_m.clk_us);
+        return;
+    }
+    if (c == '\n') {
+        c = '\r';
+    }
+    const char *p = strchr(s_us_plain, c);
+    bool shift = false;
+    if (!p || !c) {
+        p = strchr(s_us_shift, c);
+        shift = true;
+        if (!p || !c) {
+            return;
+        }
+    }
+    int key = sunkbd_from_hid((uint8_t)(0x04 + (shift ? p - s_us_shift : p - s_us_plain)));
+    if (shift) {
+        sun4c_key(&s_m, 99, true);
+    }
+    sun4c_key(&s_m, key, true);
+    sun4c_key(&s_m, key, false);
+    if (shift) {
+        sun4c_key(&s_m, 99, false);
+    }
+    sun4c_run(&s_m, sparc_clk(&s_m.cpu) + (shift ? 40000 : 25000) * s_m.clk_us);
 }
 
 /* SUN_TYPE's entries */
@@ -393,6 +546,15 @@ int main(int argc, char **argv)
         cfg.set_ram[i] = s_ram + ((size_t)i << 24);
     }
     cfg.floppy_ejected = floppy_ejected;
+    if ((e = getenv("SUN_FB")) && *e) {
+        if (strcmp(e, "bwtwo")) {
+            fprintf(stderr, "SUN_FB: bwtwo or nothing\n");
+            return 2;
+        }
+        s_fb_ram = calloc(1, SBUSFB_RAM_BYTES);
+        cfg.fb_type = SBUSFB_BWTWO;
+        cfg.fb_ram = s_fb_ram;
+    }
     sun4c_init(&s_m, &cfg);
     s_m.cpu.hook = hook;
     if ((e = getenv("SUN_FD")) && *e) {
@@ -448,7 +610,11 @@ int main(int argc, char **argv)
     while (sparc_clk(&s_m.cpu) < end && !s_stopped && !s_m.cpu.error_mode) {
         if (s_script_next < s_script_n) {
             script_line_t *l = &s_script[s_script_next];
-            if (!script_at && (!l->wait[0] || strstr(s_seen, l->wait))) {
+            char tail[512] = "";
+            if (s_fb_ram && !script_at && l->wait[0] && fb_changed()) {
+                fb_tail(tail, sizeof(tail));
+            }
+            if (!script_at && (!l->wait[0] || strstr(s_seen, l->wait) || strstr(tail, l->wait))) {
                 script_at = sparc_clk(&s_m.cpu) + (uint64_t)(l->delay_ms * 1000.0 * s_m.clk_us);
                 fprintf(stderr, "[%10.3f ms] script %d: \"%s\" seen\n",
                         (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0, s_script_next + 1, l->wait);
@@ -457,7 +623,9 @@ int main(int argc, char **argv)
             }
             if (script_at && sparc_clk(&s_m.cpu) >= script_at) {
                 for (const char *t = l->text; *t; t++) {
-                    if (*t == '\001') {
+                    if (s_fb_ram) {
+                        kbd_type(*t);
+                    } else if (*t == '\001') {
                         sun4c_serial_break(&s_m, SUN4C_TTYA, true);
                         sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 10000 * s_m.clk_us);
                         sun4c_serial_break(&s_m, SUN4C_TTYA, false);
@@ -471,7 +639,8 @@ int main(int argc, char **argv)
                 s_script_next++;
                 continue;
             }
-        } else if (until && strstr(s_seen, until)) {
+        } else if (until && (strstr(s_seen, until) || (s_fb_ram && fb_changed() && (fb_read_text(), 1) &&
+                                                         fb_screen_has(until)))) {
             fprintf(stderr, "[%10.3f ms] \"%s\" seen: the end\n", (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0,
                     until);
             break;
@@ -499,7 +668,9 @@ int main(int argc, char **argv)
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
             if (at <= sparc_clk(&s_m.cpu)) {
                 for (const char *t = s_type[s_type_next].text; *t; t++) {
-                    if (*t == '\001') {
+                    if (s_fb_ram) {
+                        kbd_type(*t);
+                    } else if (*t == '\001') {
                         sun4c_serial_break(&s_m, SUN4C_TTYA, true);
                         sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 10000 * s_m.clk_us);
                         sun4c_serial_break(&s_m, SUN4C_TTYA, false);
@@ -521,6 +692,17 @@ int main(int argc, char **argv)
     state();
     if (screen) {
         print_screen();
+    }
+    if (s_fb_ram && getenv("SUN_FBTEXT")) {
+        fb_read_text();
+        fprintf(stderr, "---- framebuffer (video %s) ----\n", sbusfb_video(&s_m.fb) ? "on" : "off");
+        for (int y = 0; y < FB_ROWS; y++) {
+            fprintf(stderr, "%s\n", s_fbtext[y]);
+        }
+        fprintf(stderr, "-------------------------------\n");
+    }
+    if (s_fb_ram && (e = getenv("SUN_FBDUMP"))) {
+        fb_dump(e);
     }
     if (nvram_file) {
         FILE *nf = fopen(nvram_file, "wb");

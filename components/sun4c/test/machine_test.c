@@ -13,6 +13,7 @@
 
 static sun4c_t s_m;
 static uint8_t s_prom[128 * 1024];
+static uint8_t s_fb_ram[SBUSFB_RAM_BYTES];
 static uint8_t s_cache_ram[SUN4C_CACHE_RAM_BYTES];
 static int s_failed, s_checks;
 
@@ -33,10 +34,11 @@ static void quiet(void *ctx, const char *text)
     }
 }
 
-/* Runs a test PROM to its DONE (or 50 ms); the CPU's error modes from
- * `ta 5` become watchdog resets
+/* Runs a test PROM to its DONE (or `ms`); the CPU's error modes from
+ * `ta 5` become watchdog resets; a bwtwo in slot 3 (and the keyboard and
+ * mouse) with `fb`
  */
-static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
+static bool run_with(const char *dir, const char *name, unsigned mb, uint8_t *ram, bool fb, unsigned ms)
 {
     char path[512];
     snprintf(path, sizeof(path), "%s/t_%s.bin", dir, name);
@@ -57,9 +59,13 @@ static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
         cfg.set_ram[i] = ram + ((size_t)i << 24);
     }
     sun4c_memory_sets(mb, cfg.set_mb);
+    if (fb) {
+        cfg.fb_type = SBUSFB_BWTWO;
+        cfg.fb_ram = s_fb_ram;
+    }
     sun4c_init(&s_m, &cfg);
     s_m.hold_error = true;
-    uint64_t end = 50ull * 1000 * s_m.clk_us;
+    uint64_t end = (uint64_t)ms * 1000 * s_m.clk_us;
     while (sparc_clk(&s_m.cpu) < end) {
         sun4c_run(&s_m, end);
         if (s_m.cpu.error_mode && s_m.cpu.last_tt == 0x85) {
@@ -92,6 +98,27 @@ static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
     return true;
 }
 
+static bool run(const char *dir, const char *name, unsigned mb, uint8_t *ram)
+{
+    return run_with(dir, name, mb, ram, false, 50);
+}
+
+/* A character the keyboard/mouse SCC's channel received within `ms`: -1 none */
+static int scc_char(int ch, unsigned ms)
+{
+    uint64_t now = sparc_clk(&s_m.cpu);
+    for (unsigned t = 0; t <= ms; t++) {
+        uint64_t at = now + (uint64_t)t * 1000 * s_m.clk_us;
+        z8530_sync(&s_m.scc[0], at);
+        if (z8530_read(&s_m.scc[0], ch, false, at) & 1) {
+            sparc_add_clk(&s_m.cpu, (uint64_t)t * 1000 * s_m.clk_us);
+            return z8530_read(&s_m.scc[0], ch, true, at);
+        }
+    }
+    sparc_add_clk(&s_m.cpu, (uint64_t)ms * 1000 * s_m.clk_us);
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "build";
@@ -109,6 +136,31 @@ int main(int argc, char **argv)
     run(dir, "sbus", 16, ram);
     run(dir, "reset", 16, ram);
     check(s_m.resets == 3, "reset: power-on, watchdog, software");
+    if (run_with(dir, "fb", 16, ram, true, 100)) {
+        check(s_m.fb.line_key[1] == 2 && s_m.fb.line_key[0] == 0 && s_m.fb.line_key[2] == 0,
+              "fb: line 1's key moved by its two writes (at 144), not its neighbours'");
+        check(!memcmp(s_fb_ram + 0x90, "\x12\x77\x56\x78", 4), "fb: the memory in the host's block, big-endian");
+    }
+    if (run_with(dir, "kbd", 16, ram, true, 200)) {
+        /* keys and the mouse into the receivers t_kbd turned on */
+        sun4c_key(&s_m, SUNKBD_A, true);
+        check(scc_char(Z8530_A, 20) == SUNKBD_A, "kbd: A pressed: 77");
+        sun4c_key(&s_m, SUNKBD_A, false);
+        check(scc_char(Z8530_A, 20) == (SUNKBD_A | 0x80) && scc_char(Z8530_A, 20) == SUNKBD_IDLE,
+              "kbd: released: 77 | 0x80, then idle");
+        sun4c_mouse(&s_m, 10, -5, 1);
+        int b[5];
+        for (int i = 0; i < 5; i++) {
+            b[i] = scc_char(Z8530_B, 20);
+        }
+        check(b[0] == 0x83 && b[1] + b[3] == 10 && (int8_t)b[2] + (int8_t)b[4] == 5,
+              "mouse: left button (0x83), 10 right, 5 up in two pairs");
+        check(scc_char(Z8530_B, 20) == -1, "mouse: nothing more");
+    }
+    sun4c_config_t none = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = quiet };
+    sun4c_init(&s_m, &none);
+    sun4c_key(&s_m, SUNKBD_A, true);
+    check(!s_m.kbd_present && s_m.scc[0].ch[Z8530_A].rx_head == 0, "no framebuffer: no keyboard");
 
     /* the memory sizes' sets */
     uint8_t sets[4];

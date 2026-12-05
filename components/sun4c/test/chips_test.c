@@ -15,7 +15,13 @@
  * 53C90's missing configuration register 2) and the LANCE (its reset,
  * CSR1-3 only while stopped, the initialization block by DMA, a frame
  * sent with no carrier, internal loopback with the CRC, BSWP, a missed
- * frame, a bad descriptor handed back, a memory error).
+ * frame, a bad descriptor handed back, a memory error); the bwtwo (its
+ * FCode PROM's header and checksum, the registers, the vertical retrace's
+ * interrupt and its enable, the memory's lines and their keys, the
+ * picture's pixels), the Type 4 keyboard (the reset's answer with and
+ * without keys held, make, break and idle, the layout, the LEDs' byte, the
+ * HID usages' stations) and the mouse (its packet: buttons, two pairs of
+ * moves, the clamp, nothing when nothing changed).
  *
  *   build/chips_test
  */
@@ -29,6 +35,8 @@
 #include "mk48t02.h"
 #include "ncr53c90.h"
 #include "s4dma.h"
+#include "sbusfb.h"
+#include "sunkbd.h"
 #include "z8530.h"
 
 static int s_checks, s_failed;
@@ -1547,6 +1555,155 @@ static void lance_tests(void)
           (AM7990_MERR | AM7990_ERR | AM7990_INTR), "no READY: MERR, no IDON");
 }
 
+/* ---- The bwtwo ---- */
+
+static bool s_fb_irq;
+static int s_fb_irqs;
+
+static void fb_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_fb_irqs += on && !s_fb_irq;
+    s_fb_irq = on;
+}
+
+static void fb_tests(void)
+{
+    static uint8_t ram[SBUSFB_RAM_BYTES];
+    sbusfb_t fb;
+    const sbusfb_config_t cfg = { .type = SBUSFB_BWTWO, .irq = fb_irq, .time_hz = 20000000 };
+    sbusfb_init(&fb, &cfg, ram);
+    uint64_t t = 0;
+    /* the FCode PROM: version1, its length and the body's checksum in the header */
+    uint32_t len = sbusfb_read(&fb, 4, 4, t), sum = 0;
+    for (uint32_t i = 8; i < len; i++) {
+        sum += sbusfb_read(&fb, i, 1, t);
+    }
+    check(sbusfb_read(&fb, 0, 1, t) == 0xFD && len == fb.fcode_bytes && (sum & 0xFFFF) == sbusfb_read(&fb, 2, 2, t),
+          "fb: the FCode header: version1, the length, the body's checksum");
+    check(sbusfb_read(&fb, len - 1, 1, t) == 0x00 && sbusfb_read(&fb, len, 1, t) == 0xFF, "fb: end0, then erased");
+    /* the registers */
+    check(sbusfb_read(&fb, SBUSFB_REGS + 0x11, 1, t) == 0x32, "fb: status 1152 x 900, mono");
+    check(!sbusfb_video(&fb), "fb: video off after the reset");
+    uint16_t epoch = fb.epoch;
+    sbusfb_write(&fb, SBUSFB_REGS + 0x30, 1, SBUSFB_CTL_VENAB | SBUSFB_CTL_TIMING, t);
+    check(sbusfb_video(&fb) && fb.epoch != epoch, "fb: the control register's mirror at +0x30: video on, every line new");
+    /* the vertical retrace: 66 a second, only while enabled */
+    uint32_t frame = 20000000 / 66;
+    sbusfb_sync(&fb, t + 2 * frame);
+    check(s_fb_irqs == 0 && sbusfb_next_event(&fb) == UINT64_MAX, "fb: no interrupt, no event without the enable");
+    t += 2 * frame;
+    sbusfb_write(&fb, SBUSFB_REGS + 0x10, 1, SBUSFB_CTL_IENAB | SBUSFB_CTL_VENAB, t);
+    uint64_t at = sbusfb_next_event(&fb);
+    check(at > t && at <= t + frame, "fb: the next retrace within a frame");
+    sbusfb_sync(&fb, at - 1);
+    check(!s_fb_irq, "fb: not before it");
+    sbusfb_sync(&fb, at);
+    check(s_fb_irq && sbusfb_read(&fb, SBUSFB_REGS + 0x11, 1, at) == 0xB2, "fb: at the retrace: the interrupt, status 0xB2");
+    check(sbusfb_next_event(&fb) == at + frame, "fb: the next one a frame later");
+    sbusfb_write(&fb, SBUSFB_REGS + 0x10, 1, SBUSFB_CTL_VENAB, at);
+    check(!s_fb_irq && sbusfb_read(&fb, SBUSFB_REGS + 0x11, 1, at) == 0x32, "fb: the enable cleared: the interrupt gone");
+    /* the memory: lines of 144 bytes, keys, 128 KB repeated */
+    sbusfb_write(&fb, SBUSFB_VRAM + 143, 2, 0xC001, at);           /* line 0's last byte, line 1's first */
+    check(ram[143] == 0xC0 && ram[144] == 0x01 && fb.line_key[0] == 1 && fb.line_key[1] == 1 && fb.line_key[2] == 0,
+          "fb: two bytes on two lines: both keys move");
+    check(sbusfb_read(&fb, SBUSFB_VRAM + 0x3E0000 + 144, 1, at) == 0x01, "fb: the memory repeated every 128 KB to 4 MB");
+    check(sbusfb_read(&fb, 0xC00000 + 144, 1, at) == 0xFF, "fb: nothing at 0xC00000");
+    uint32_t key = sbusfb_line_key(&fb, 1);
+    sbusfb_write(&fb, SBUSFB_REGS + 0x10, 1, 0, at);
+    check(sbusfb_line_key(&fb, 1) != key, "fb: video off: every line's key moves");
+    uint16_t line[SBUSFB_WIDTH];
+    sbusfb_render_line(&fb, 1, line);
+    check(line[7] == 0, "fb: video off: black");
+    sbusfb_write(&fb, SBUSFB_REGS + 0x10, 1, SBUSFB_CTL_VENAB, at);
+    sbusfb_render_line(&fb, 1, line);
+    check(line[6] == 0xFFFF && line[7] == 0x0000 && line[8] == 0xFFFF, "fb: a 1 bit black, a 0 white, the MSB first");
+    sbusfb_render_line(&fb, 0, line);
+    check(line[1143] == 0xFFFF && line[1144] == 0 && line[1145] == 0 && line[1146] == 0xFFFF,
+          "fb: line 0's last byte (0xC0) at pixels 1144-1145");
+    sbusfb_reset(&fb, at);
+    check(!sbusfb_video(&fb) && sbusfb_next_event(&fb) == UINT64_MAX, "fb: the reset: video and the interrupt off");
+}
+
+/* ---- The Type 4 keyboard and the mouse ---- */
+
+static uint8_t s_kb[64];
+static int s_kb_n;
+
+static void kb_send(void *ctx, uint8_t b)
+{
+    (void)ctx;
+    s_kb[s_kb_n++ % 64] = b;
+}
+
+static bool kb_got(const char *bytes, int n)
+{
+    bool ok = s_kb_n == n && !memcmp(s_kb, bytes, (size_t)n);
+    s_kb_n = 0;
+    return ok;
+}
+
+static void kbd_tests(void)
+{
+    sunkbd_t k;
+    const sunkbd_config_t cfg = { .send = kb_send, .layout = 0 };
+    sunkbd_init(&k, &cfg);
+    sunkbd_command(&k, 0x01);
+    check(kb_got("\xFF\x04\x7F", 3), "kbd: reset: 0xFF, type 4, idle");
+    sunkbd_command(&k, 0x0F);
+    check(kb_got("\xFE\x00", 2), "kbd: layout: 0xFE, 0 (US)");
+    sunkbd_key(&k, SUNKBD_L1, true);
+    sunkbd_key(&k, SUNKBD_A, true);
+    sunkbd_key(&k, SUNKBD_A, true);
+    check(kb_got("\x01\x4D", 2), "kbd: L1 and A down (A once)");
+    sunkbd_key(&k, SUNKBD_A, false);
+    check(kb_got("\xCD", 1), "kbd: A up, L1 still down: no idle");
+    sunkbd_command(&k, 0x01);
+    check(kb_got("\xFF\x04\x01", 3), "kbd: reset with L1 held: its station, no idle");
+    sunkbd_key(&k, SUNKBD_L1, false);
+    check(kb_got("\x81\x7F", 2), "kbd: the last key up: idle");
+    sunkbd_command(&k, 0x0E);
+    sunkbd_command(&k, 0x01);
+    check(kb_got("", 0) && k.leds == 1, "kbd: the LEDs' byte (1) taken as theirs, not a reset");
+    sunkbd_command(&k, 0x02);
+    check(k.bell, "kbd: bell on");
+    sunkbd_command(&k, 0x03);
+    check(!k.bell, "kbd: bell off");
+    check(sunkbd_from_hid(0x04) == 77 && sunkbd_from_hid(0x1D) == 100 && sunkbd_from_hid(0x27) == 39 &&
+          sunkbd_from_hid(0x28) == 89 && sunkbd_from_hid(0x29) == 29 && sunkbd_from_hid(0x2C) == 121,
+          "kbd: HID a, z, 0, Return, Escape, Space");
+    check(sunkbd_from_hid(0x3A) == 5 && sunkbd_from_hid(0x43) == 7 && sunkbd_from_hid(0x45) == 11,
+          "kbd: HID F1, F10, F12");
+    check(sunkbd_from_hid(0x52) == 69 && sunkbd_from_hid(0x50) == 91 && sunkbd_from_hid(0x4F) == 93 &&
+          sunkbd_from_hid(0x51) == 113 && sunkbd_from_hid(0x60) == 69, "kbd: the arrows as R8, R10, R12, R14 (KP 8 too)");
+    check(sunkbd_from_hid(0x78) == 1 && sunkbd_from_hid(0x7E) == 95 && sunkbd_from_hid(0x75) == 118,
+          "kbd: HID Stop (L1), Find (L9), Help");
+    check(sunkbd_from_hid(0xE0) == 76 && sunkbd_from_hid(0xE1) == 99 && sunkbd_from_hid(0xE5) == 110 &&
+          sunkbd_from_hid(0xE3) == 120 && sunkbd_from_hid(0x63) == 50 && sunkbd_from_hid(0x80) == 0,
+          "kbd: Control, the Shifts, Meta, KP ., nothing for 0x80");
+
+    sunmouse_t ms;
+    const sunmouse_config_t mcfg = { .send = kb_send };
+    sunmouse_init(&ms, &mcfg);
+    check(!sunmouse_send(&ms) && s_kb_n == 0, "mouse: nothing to say");
+    sunmouse_input(&ms, 10, -5, 1);
+    check(sunmouse_send(&ms) && kb_got("\x83\x05\x03\x05\x02", 5), "mouse: left (0x83), x 5+5, y up 3+2");
+    check(!sunmouse_send(&ms), "mouse: then nothing");
+    sunmouse_input(&ms, 0, 0, 2);
+    check(sunmouse_send(&ms) && kb_got("\x86\x00\x00\x00\x00", 5), "mouse: the right button (0x86)");
+    sunmouse_input(&ms, 0, 0, 4 | 2);
+    check(sunmouse_send(&ms) && kb_got("\x84\x00\x00\x00\x00", 5), "mouse: middle and right (0x84)");
+    sunmouse_input(&ms, -300, 0, 0);
+    check(sunmouse_send(&ms) && s_kb_n == 5 && s_kb[0] == 0x87 && (int8_t)s_kb[1] == -127 && (int8_t)s_kb[3] == -127,
+          "mouse: 300 left: two clamped halves first");
+    s_kb_n = 0;
+    check(sunmouse_send(&ms) && s_kb_n == 5 && (int8_t)s_kb[1] + (int8_t)s_kb[3] == -46, "mouse: the rest next");
+    s_kb_n = 0;
+    sunmouse_input(&ms, 7, 7, 1);
+    sunmouse_drop(&ms);
+    check(!sunmouse_send(&ms), "mouse: dropped (nobody listening)");
+}
+
 int main(void)
 {
     scc_tests();
@@ -1560,6 +1717,8 @@ int main(void)
     diskcache_tests();
     sunos_tests();
     lance_tests();
+    fb_tests();
+    kbd_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

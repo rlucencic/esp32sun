@@ -20,8 +20,11 @@
  * image in it), the Am79C30A audio chip (am79c30.h: no sound out yet),
  * SBus slot 0 (s4dma.h: the S4-DMA's ID word and SCSI
  * DMA channel; ncr53c90.h: the ESP, the host's SCSI targets on its bus;
- * am7990.h: the LANCE, no network yet), DVMA in context 0. Every other device (SBus
- * slots 1-3 among them) is absent:
+ * am7990.h: the LANCE, no network yet), DVMA in context 0, a framebuffer
+ * card in SBus slot 3 if the host gives one (sbusfb.h: the bwtwo, our own
+ * FCode PROM on it) and with it the Type 4 keyboard and the mouse on the
+ * keyboard/mouse SCC (sunkbd.h). Every other device (SBus slots 1-2 among
+ * them) is absent:
  * an access times out (as on a machine without it), once logged.
  *
  * Time: the CPU's clocks (sparc_t.clk) since power-on.
@@ -39,6 +42,8 @@
 #include "scsi.h"
 #include "am7990.h"
 #include "am79c30.h"
+#include "sbusfb.h"
+#include "sunkbd.h"
 
 typedef enum {
     SUN4C_SS1,                      /* SPARCstation 1, Sun 4/60 */
@@ -131,6 +136,13 @@ typedef struct {
     scsi_target_t *scsi[8];
     /* The floppy drive ejected its diskette (the software's eject): NULL none */
     void (*floppy_ejected)(void *ctx);
+    /* A framebuffer card in SBus slot 3 (SBUSFB_NONE: none, the slot
+     * empty), its memory and keys the host's (SBUSFB_RAM_BYTES). With one,
+     * the Type 4 keyboard and the mouse are plugged in too; without, the
+     * machine is a server: the console on ttya, "No Keyboard"
+     */
+    sbusfb_type_t fb_type;
+    uint8_t *fb_ram;
     void *ctx;
 } sun4c_config_t;
 
@@ -197,6 +209,12 @@ typedef struct sun4c {
     s4dma_t dma;                    /* SBus slot 0's S4-DMA: the ID word, the SCSI DMA channel (0xF8400000) */
     ncr53c90_t esp;                 /* the ESP SCSI controller (0xF8800000) */
     am7990_t lance;                 /* the LANCE Ethernet controller (0xF8C00000) */
+    sbusfb_t fb;                    /* SBus slot 3's framebuffer (0xFE000000) */
+    bool kbd_present;               /* the keyboard and mouse plugged in (with a framebuffer) */
+    sunkbd_t kbd;                   /* the Type 4 keyboard (the SCC's channel A at 0xF0000004) */
+    sunmouse_t mouse;               /* the mouse (channel B at 0xF0000000) */
+    uint8_t kbd_out[32];            /* the keyboard's answers on their way to the SCC */
+    uint8_t kbd_head, kbd_tail;
     /* Type 1 accesses (as 0xFxxxxxxx) logged between these: 0 none */
     uint32_t io_trace_lo, io_trace_hi;
     uint32_t *cache_tag;            /* cfg.cache_ram's 4096 tags ... */
@@ -219,6 +237,14 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte);
  * console's abort when ttya is the console
  */
 void sun4c_serial_break(sun4c_t *m, int line, bool on);
+/* The Type 4 keyboard's key (its station, sunkbd_from_hid()) pressed or
+ * released; nothing without the keyboard
+ */
+void sun4c_key(sun4c_t *m, int key, bool down);
+/* The mouse moved (x right, y down) and its buttons (1 left, 2 right, 4
+ * middle)
+ */
+void sun4c_mouse(sun4c_t *m, int dx, int dy, uint8_t buttons);
 /* A diskette into the floppy drive (NULL: taken out); i82072.h's
  * i82072_diskette_geometry() fills in an image's geometry
  */

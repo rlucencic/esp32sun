@@ -7,12 +7,13 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. The drives on the Tab5 (built 2026-12-05, not flashed): the installed
-   SunOS 4.1.4 image (`docs/sunos-install.md`) in sd0, `boot disk` to the
-   login prompt; the SD card's speed through the 64 KB window
-   (`diskcache.h`), its flush every second; a blank disk made from the
-   setup screen; a diskette. The machine's size in internal RAM (it grew:
-   the 82072's sector, the audio chip).
+1. The drives on the Tab5, what's left (the installed SunOS 4.1.4 booted
+   from the SD card to root's login on 2026-12-05, docs/sunos-install.md;
+   the machine 73 KB, in internal RAM; the disk's free space and SunOS's
+   free memory on the web page): a blank disk made from the setup screen;
+   a diskette; the SD card's speed under a heavy write (the 64 KB window,
+   `diskcache.h`); the console's type `sun` in the install script
+   (`tools/sunos414/2-suninstall.txt` answers `vt100`).
 2. Speed on the Tab5 (below): the SCC's polling, then the question of a
    translating core as esp32ami's 68EC020 got.
 3. Sound: the Am79C30A's samples (mu-law, 8 kHz) to the host (phase 6).
@@ -21,8 +22,11 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    over a second, so the obio accesses take longer there (their wait
    states aren't documented). The host runner (emulated seconds) meets it
    every boot, the board (the host's clock, 17-20% speed) shouldn't.
-5. Check a real keyboard on the Tab5's terminal (typed through the
-   console's `T` so far, which takes the same queue).
+5. The keyboard on the Tab5's terminal: the user typed `hinv` on the Tab5
+   Keyboard into the Indigo's (the same path, 2026-12-05); not tried on
+   the Sun's. The machines' own keyboards (the Sun's Type 4 on the SCC's
+   keyboard line) come with a framebuffer (phase 6): until then the PROM
+   says "No Keyboard", truly.
 6. The older PROM 1.3 (1989-06-27, `~/Development/sun-dl/2026-12-05/rom/`,
    known by its CRC): "The SCSI bus is hung" (2026-12-05, with targets on
    the bus): it never clears the S4-DMA CSR's RESET bit (it writes

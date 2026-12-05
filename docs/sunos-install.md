@@ -77,6 +77,28 @@ Put the image in the drives' folder (`sun/` on the SD card or in
 `setenv boot-device disk` and `setenv diag-switch? false` (then it boots
 the disk by itself).
 
+**The console's terminal type: make it `sun`.** Suninstall's answer
+(`vt100`) goes into `/etc/ttytab`'s console line, and root's `.login`
+(`tset`) then sends the VT100's init, `ESC[1;24r ESC[24;1H`: a scrolling
+region of 24 rows on our 34-row terminal, the shell below old text. The
+`sun` entry is 80 x 34 with the sequences esp32emu's terminal has
+(cursor addressing, erasing, insert/delete line and character, bold,
+underline, reverse; its reset `ESC [ s`). As root, once:
+`sed '/^console/s/vt100/sun/' /etc/ttytab > /tmp/tt && cp /tmp/tt
+/etc/ttytab && kill -HUP 1`, then log in again (done on the Tab5's copy,
+2026-12-05: a clean full screen after login; the image kept on the PC
+still says vt100). In a session still in the 24 rows, `reset` sends
+`ESC [ s` and the whole screen scrolls again.
+
+**On the Tab5** (2026-12-05): the image uploaded through the web page's
+API (`curl -T`, 425 MB in 5 min 17 s, 1.3 MB/s) into `sun/`, inserted
+as sd0; after Start, `B`, `T n`, a blank line, `T boot disk\n`: "SunOS
+Release 4.1.4" 20 s later, multi-user ("starting network daemons") 262
+s after Start (18-23% speed, 3.7 MIPS in the kernel's idle loop), root's
+login, `df` as on the host; the web page shows the disk's free space
+(as df) and "SunOS is running: 7760 KB of 16008 KB free". `sync; halt`
+before reflashing: "syncing file systems... done", the writes on the card.
+
 ## Notes
 
 - The clock: a new NVRAM makes the PROM restart the clock at 1968-01-01

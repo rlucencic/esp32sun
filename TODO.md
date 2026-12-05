@@ -7,26 +7,30 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. The drives on the Tab5, what's left (the installed SunOS 4.1.4 booted
+1. The framebuffer, keyboard and mouse on the Tab5 (built, not flashed:
+   2026-12-05's work was checked in sdlsun and the host runner): the
+   bwtwo's picture scaled into the panel (EMU_SCALE_SMOOTH, `line_key`),
+   the Tab5 Keyboard and Bluetooth/USB keyboards on the Type 4, the touch
+   screen as the mouse (touchpad), SunView's speed there (the console's
+   scroll writes the whole 128 KB through the slow path), the PSRAM left
+   with the framebuffer's 130 KB. Then the cgthree (8 bits, a Bt458: FCode
+   with `fb8-install`, 1 MB of memory, the palette), the Type 4's bell and
+   click (with sound, 3).
+2. The drives on the Tab5, what's left (the installed SunOS 4.1.4 booted
    from the SD card to root's login on 2026-12-05, docs/sunos-install.md;
    the machine 73 KB, in internal RAM; the disk's free space and SunOS's
    free memory on the web page): a blank disk made from the setup screen;
    a diskette; the SD card's speed under a heavy write (the 64 KB window,
    `diskcache.h`); the console's type `sun` in the install script
    (`tools/sunos414/2-suninstall.txt` answers `vt100`).
-2. Speed on the Tab5 (below): the SCC's polling, then the question of a
+3. Speed on the Tab5 (below): the SCC's polling, then the question of a
    translating core as esp32ami's 68EC020 got.
-3. Sound: the Am79C30A's samples (mu-law, 8 kHz) to the host (phase 6).
-4. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
+4. Sound: the Am79C30A's samples (mu-law, 8 kHz) to the host (phase 6).
+5. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
    move within ~430 ms (emulated) of reset: on a real SS1 that window is
    over a second, so the obio accesses take longer there (their wait
    states aren't documented). The host runner (emulated seconds) meets it
    every boot, the board (the host's clock, 17-20% speed) shouldn't.
-5. The keyboard on the Tab5's terminal: the user typed `hinv` on the Tab5
-   Keyboard into the Indigo's (the same path, 2026-12-05); not tried on
-   the Sun's. The machines' own keyboards (the Sun's Type 4 on the SCC's
-   keyboard line) come with a framebuffer (phase 6): until then the PROM
-   says "No Keyboard", truly.
 6. The older PROM 1.3 (1989-06-27, `~/Development/sun-dl/2026-12-05/rom/`,
    known by its CRC): "The SCSI bus is hung" (2026-12-05, with targets on
    the bus): it never clears the S4-DMA CSR's RESET bit (it writes
@@ -37,6 +41,41 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    documents here. Then its "Synchronous Error Reg Test" prints "bad serr
    reg" for 0-FF (it writes the bus error registers, which we keep read
    only). Its audio test passes since the Am79C30A (2026-12-05).
+
+## Graphics and input (2026-12-05): the bwtwo, the Type 4, the mouse, SunView
+
+The user's request: the Sun framebuffer, keyboard and mouse first, tested
+in sdlsun. Done on the PC (docs/hardware.md has the details and sources):
+- **The bwtwo in SBus slot 3** with an FCode PROM of our own
+  (`tools/fcode.py`, `tools/fcode/bwtwo.fth`, from the SBus B.0 spec and
+  Writing FCode 2.0; the PROM 2.9 refuses the old 4-byte IDs in a plug-in
+  slot): the PROM probes it ("at 3,0 bwtwo"), installs it as its console
+  (the banner, the logo, "Keyboard Present"); SunOS 4.1.4 attaches it
+  ("bwtwo0 at SBus slot 3 0x0 pri 7"), boots to its login on it.
+- **The Type 4 keyboard** (reset, layout, LEDs, make/break/idle, Stop-A)
+  and **the mouse** (Mouse Systems, 1200 baud; on a line at another speed a
+  garbage character and a break, which SunOS's `ms` module needs to step
+  its speed probe from 9600 to 1200), present with a framebuffer.
+- **The glue** (both): the setup row Framebuffer (None, bwtwo: the
+  default), the screen the framebuffer once its video is on (else ttya's
+  terminal), the keyboard into what's shown, Pause the abort, the mouse
+  (and the Tab5's touchpad), `line_key` a line, the console's `T` on the
+  Type 4, `B` Stop-A, `M` and `K`; status rows Screen, Keyboard, Mouse.
+- **SunView**: SUNVIEW_USERS from the CD added to the installed image
+  (`tools/sunos414/4-sunview.txt`; the image
+  `~/Development/sun-dl/2026-12-05/sunview/sunos414-sunview.img`, not in
+  git); `sunview` in sdlsun: the console window, a shelltool, the clock,
+  the icons, typing in the shelltool, the root menu on the right button, a
+  new Shell Tool from its Shells submenu and typing into it.
+- The host runner: `SUN_FB`, `SUN_FBTEXT` (the screen read in the console
+  font), `SUN_FBDUMP`, `SUN_MOUSE`, typing on the keyboard.
+- Tests: chips_test 254 (the bwtwo, the keyboard, the mouse: 42 new),
+  machine_test 133 (t_fb, t_kbd, the mouse's speed: 33 new); planted bugs
+  caught (the picture's polarity, the enable not clearing the interrupt,
+  a line's key, the idle code, the LED byte, the buttons' order, no
+  keyboard, the card's level, the memory's decode, the garbage character,
+  the break's end, any speed accepted). The Tab5 build compiles without
+  new warnings; not flashed.
 
 ## Storage (2026-12-05): SCSI, the floppy, SunOS 4.1.4 installed
 
@@ -270,7 +309,9 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    check (Next 1).
 
 6. **Graphics and input**: a framebuffer (an FCode PROM for it: a dump or
-   our own), the Type 4 keyboard and the mouse.
+   our own), the Type 4 keyboard and the mouse. Done on the PC 2026-12-05
+   (above): the bwtwo with our own FCode, the keyboard, the mouse, SunView.
+   Left: the Tab5's check (Next 1), the cgthree.
 
 7. **Networking and speed**: the LANCE (TAP, a packet file), profiles on
    the Pi, a Mac and a Ryzen; a faster interpreter only then. The LANCE

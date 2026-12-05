@@ -99,6 +99,38 @@ login, `df` as on the host; the web page shows the disk's free space
 (as df) and "SunOS is running: 7760 KB of 16008 KB free". `sync; halt`
 before reflashing: "syncing file systems... done", the writes on the card.
 
+## SunView (2026-12-05)
+
+Mini_install leaves SunView out (only the links in /usr/bin and
+`sunview1/fileview`, `sv_acquire`, `sv_release`). The CD's
+`EXPORT/EXEC/SUN4_SUNOS_4_1_4/SUNVIEW_USERS` (a tar of 2.6 MB: the tools in
+`bin/sunview1`, the fonts, defaults, root menu and icons, libsuntool and
+libsunwindow) unpacks into /usr. `tools/sunos414/4-sunview.txt` does it from
+SunOS with the CD in sr0, on ttya (no framebuffer needed):
+
+```sh
+cp --sparse=always sunos414-sun0424.img sunos414-sunview.img
+SUN_SD0=sunos414-sunview.img SUN_CD=$CD SUN_SCRIPT=tools/sunos414/4-sunview.txt \
+  SUN_UNTIL=halted $H/build/sun_host $ROM 400000
+```
+
+(`mount -r -t hsfs /dev/sr0 /cdrom`, `cd /usr`, `tar xpf
+/cdrom/export/exec/sun4_sunos_4_1_4/sunview_users`; /usr then 38456 KB
+used of 86879.) It also makes the console's terminal type `sun`. Each step
+waits for the prompt `ss1# `: a bare `#` matched the motd's "#2" and the
+commands typed ahead went into tset's flush (the tar unpacked into / once).
+
+The image (not in git): `~/Development/sun-dl/2026-12-05/sunview/sunos414-sunview.img`.
+With the framebuffer (the setup screen's Framebuffer: bwtwo, the default)
+and that image in sd0: `boot disk` (or `setenv boot-device disk` and
+`setenv diag-switch? false` once), log in as root, `sunview`: the console
+window, a shelltool, the clock, the icons. The mouse's first moves go to
+SunOS's speed probe (hardware.md: 9600, 4800, then 1200 baud, then eight
+packets thrown away), then the pointer follows; the right button gives the
+root menu (Shells, Editors, Tools, ..., Exit SunView), focus follows the
+pointer. Checked in sdlsun (2026-12-05): typing in the shelltool, a new
+Shell Tool from Shells, typing into it.
+
 ## Notes
 
 - The clock: a new NVRAM makes the PROM restart the clock at 1968-01-01

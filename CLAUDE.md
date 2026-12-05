@@ -34,11 +34,14 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   `roms/README.md`) to the `prom_ss1` partition; `app-flash` only the app.
   The Tab5 is shared with the other projects: after another one, a full
   `flash`. Flashing restarts the board and ends the user's session: say so
-  first. The screen shows a terminal on ttya (no framebuffer yet): the
-  PROM's output there, a keyboard's keys into it.
+  first. The screen shows the framebuffer once its video is on (the PROM's
+  console, SunOS's), a terminal on ttya before that or without one.
 - The setup screen first: Start is `t 1065 637`. Rows: Model (SPARCstation
-  1), Memory (8 or 16 MB: the PSRAM holds four 4 MB sets at most).
-- NVS namespace `sun`: `model`, `ram_mb`, `nvram` (the MK48T02's 2 KB; made
+  1), Memory (8 or 16 MB: the PSRAM holds four 4 MB sets at most),
+  Framebuffer (None: a server, the console on ttya, no keyboard; bwtwo, the
+  default since 2026-12-05: the card in SBus slot 3 with the Type 4
+  keyboard and the mouse).
+- NVS namespace `sun`: `model`, `ram_mb`, `fb`, `nvram` (the MK48T02's 2 KB; made
   with a new ID PROM when missing: 08:00:20 and three random bytes, a
   random serial); `sundisks` the drives.
 - The drives (since 2026-12-05): disk images in the SD card's `sun/`
@@ -53,31 +56,42 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   the IDF venv's Python (`-I`). Its `send` doesn't read answers: a reader
   that writes the command and reads for a while is needed for `Y`.
 
-Console commands (`main/main.c`): `T <text>` types into ttya (`\n` Return),
-`Y` prints what ttya printed (4 KB), `B` sends a break on ttya (the
-console's abort: the PROM's monitor; then `T n`, and a blank line before
-the first command, for `ok`). ttya's lines also go to the log (`ttya:`);
+Console commands (`main/main.c`): `T <text>` types where the screen shows
+(`\n` Return): on the Type 4 (a US layout) once the framebuffer shows, else
+into ttya; `Y` prints what ttya printed (4 KB), `B` the abort (Stop-A on
+the Type 4, a break on ttya: the PROM's monitor; then `T n`, and a blank
+line before the first command, for `ok`), `M dx dy [buttons]` the mouse (x
+right, y down; 1 left, 2 right, 4 middle), `K <hex> 0|1` a key by its HID
+usage. ttya's lines also go to the log (`ttya:`);
 `i` shows the PC, instructions and MIPS. With a new NVRAM the PROM sets
 diag-switch? and boots from the network after its banner, retrying for
 ever ("Lost Carrier", no network emulated): `B` stops it. The board's NVS
 keeps the NVRAM, so diag-switch? stays true there (the PROM's longer
 diagnostic path every boot) until `setenv diag-switch? false` at `ok`.
 
-**The screen** is a terminal plugged into ttya (esp32emu's `term`: 80 x 34
-cells of Gallant 12 x 22, Sun's console font, centred in 1152 x 900; a
-VT100 subset), until a framebuffer exists. A Bluetooth or USB keyboard
-types into ttya as a US terminal would (`term_key()`: the cursor keys as
-escapes), Pause sends the break.
+**The screen** (since 2026-12-05) is the bwtwo in SBus slot 3 once its
+video comes on (our own FCode PROM: the PROM installs it as its console,
+SunOS keeps it, SunView draws on it; 1152 x 900 mono scaled into the
+panel, `line_key` per line); before that, or without a framebuffer, a
+terminal plugged into ttya (esp32emu's `term`: 80 x 34 cells of Gallant 12
+x 22, Sun's console font; a VT100 subset). A Bluetooth or USB keyboard
+types into what's shown: the Type 4 by position (`sunkbd_from_hid()`), or
+ttya as a US terminal (`term_key()`); Pause is the abort either way. The
+mouse and the touch screen (esp32emu's touchpad) drive the Sun mouse.
+Which one the screen shows switches once per power-on, when the
+framebuffer's video comes on: with output-device ttya the PROM never turns
+it on and everything stays on the terminal (docs/hardware.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets and the cache's tag and data RAMs in PSRAM, the machine's 72 KB in internal RAM), the PROM from its partition, the NVRAM in NVS, ttya to the screen's terminal, the log and the console, the keyboard into ttya, status |
-| `main/settings.c` | NVS `sun`: the model, the memory |
+| `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets, the cache's tag and data RAMs and the framebuffer's memory in PSRAM, the machine's ~73 KB in internal RAM), the PROM from its partition, the NVRAM in NVS, the screen (the framebuffer once its video is on, else ttya's terminal), the log and the console, the keyboard (the Type 4 or ttya, whichever shows), the mouse and touchpad, status |
+| `main/settings.c` | NVS `sun`: the model, the memory, the framebuffer |
 | `components/sparc/` | The CPU: the SPARC integer unit (V7, V8's instructions an option), a disassembler; `test/`: assembled programs, a round trip through LLVM's assembler, a comparison with Unicorn (`make -C components/sparc/test test PYTHON=~/.venvs/unicorn/bin/python`). Speed (below): the current window's registers flat in `r[32]`, the code page's host pointer (`bus.fetch_page`, dropped by `sparc_flush_fetch()`), a countdown budget (`sparc_clk()` is the time), `attn` for the rare checks. `linker.lf` puts it in internal RAM on the board |
-| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA; the cache's RAMs the user's: `cfg.cache_ram`, `SUN4C_CACHE_RAM_BYTES`; `linker.lf` puts it in internal RAM), `sun4c_mmu.h`, the SCCs through esp32emu's `z8530` (shared with esp32sgi), `mk48t02.c` (NVRAM, clock from 1968, ID PROM), `i82072.c` (the floppy controller, diskette images), `am79c30.c` (the audio chip, no sound out yet), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller, an initiator to esp32emu's `components/scsi` targets), `am7990.c` (the LANCE), `diskcache.c` (a 64 KB window in front of a disk image for the hosts), `sunos.c` (SunOS's kernel symbols from /vmunix on its disk through a read-only UFS reader, its freemem and physmem through the MMU: the web page's Free RAM), `sun4c.c` (models, known PROMs, the drive types); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device; `SUN_SD0`/`SUN_SD1`/`SUN_CD`/`SUN_FD` images; `SUN_SCRIPT=<file>` typing that waits for text on ttya, `SUN_UNTIL=<text>` ends the run, `SUN_SCREEN` prints a VT100 screen of ttya at the end, `SUN_NVRAM=<file>` keeps the NVRAM, `SUN_FREEMEM` logs SunOS's free memory every 5 s) |
-| `tools/sunos414/` | The SunOS 4.1.4 installation as `SUN_SCRIPT` files (`docs/sunos-install.md`) |
+| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA; the cache's RAMs the user's: `cfg.cache_ram`, `SUN4C_CACHE_RAM_BYTES`; `linker.lf` puts it in internal RAM), `sun4c_mmu.h`, the SCCs through esp32emu's `z8530` (shared with esp32sgi), `mk48t02.c` (NVRAM, clock from 1968, ID PROM), `i82072.c` (the floppy controller, diskette images), `am79c30.c` (the audio chip, no sound out yet), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller, an initiator to esp32emu's `components/scsi` targets), `am7990.c` (the LANCE), `sbusfb.c` (SBus slot 3's bwtwo: its FCode PROM `fcode_bwtwo.h`, the registers, the retrace interrupt, the memory and its lines' keys in the host's block), `sunkbd.c` (the Type 4 keyboard and the Mouse Systems mouse on the keyboard/mouse SCC; HID usages and ASCII to stations), `diskcache.c` (a 64 KB window in front of a disk image for the hosts), `sunos.c` (SunOS's kernel symbols from /vmunix on its disk through a read-only UFS reader, its freemem and physmem through the MMU: the web page's Free RAM), `sun4c.c` (models, known PROMs, the drive types); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device; `SUN_SD0`/`SUN_SD1`/`SUN_CD`/`SUN_FD` images; `SUN_SCRIPT=<file>` typing that waits for text on ttya, `SUN_UNTIL=<text>` ends the run, `SUN_SCREEN` prints a VT100 screen of ttya at the end, `SUN_NVRAM=<file>` keeps the NVRAM, `SUN_FREEMEM` logs SunOS's free memory every 5 s, `SUN_FB=bwtwo` the framebuffer with the keyboard and mouse (typing then on the keyboard, `\B` Stop-A; the script's waits and `SUN_UNTIL` read the screen's text too), `SUN_FBTEXT` prints the screen's text, `SUN_FBDUMP=<file.pbm>` its picture, `SUN_MOUSE='<ms>:<dx>,<dy>,<b>;...'` the mouse) |
+| `tools/sunos414/` | The SunOS 4.1.4 installation as `SUN_SCRIPT` files (`docs/sunos-install.md`), SunView's user software added (`4-sunview.txt`) |
+| `tools/fcode.py`, `tools/fcode/` | An FCode tokenizer (and `-d` detokenizer) from the SBus B.0 spec's tables; our cards' FCode sources (`bwtwo.fth` -> `components/sun4c/fcode_bwtwo.h`, generated, committed) |
 | `roms/` | The boot PROM (Sun's, not distributed) |
 | `docs/` | The plan, the hardware reference |
 
@@ -130,6 +144,24 @@ escapes), Pause sends the break.
   (format and the miniroot; suninstall; the first boot): a mistake late
   costs only its phase. A typed `|` in a script line is text (only a last
   numeric field is the delay).
+
+- **The PROM 2.9 wants FCode from a plug-in card**: answering slot 0's old
+  4-byte ID (0xFE...) in slot 3 gave "Invalid FCode start byte". Our own
+  FCode program (tools/fcode) made the bwtwo, licence-clean: a dump of
+  Sun's card ROM isn't needed.
+- **A device that finds a line's speed by its garbage needs the garbage**:
+  SunOS's `ms` module starts the mouse's line at 9600 and steps to 4800
+  and 1200 on breaks a 1200-baud mouse makes there; meanwhile it throws
+  samples away. Our SCC hands over clean bytes at any speed, so the mouse
+  delivered packets, the zs driver read them, and SunView's pointer never
+  moved. The trace of the channel's registers (`SUN_IO`) showed the speed
+  never changing; the kernel's code (its a.out symbols, our disassembler)
+  showed why. Now the mouse sends at 1200 and gives a garbage character
+  and a break on a line at another speed (docs/hardware.md).
+- **A script's wait must match the prompt, not a character**: `#` matched
+  the motd's "#2", the next commands were typed while `.login` ran, tset
+  flushed part of them and a `tar` unpacked into / instead of /usr. Wait
+  for `ss1# ` (escaped `\#`: a line starting with `#` is a comment).
 
 ## Working with the user
 

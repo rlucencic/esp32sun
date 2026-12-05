@@ -26,7 +26,9 @@ Sources:
 - **[NBD]** NetBSD's drivers, as documentation: `sys/dev/sbus/esp_sbus.c`, `sys/dev/ic/ncr53c9x.c`, `ncr53c9xreg.h`, `lsi64854.c`, `am7990.c`, `lance.c` (copies of [NB]'s, with the data sheets and their `pdftotext -layout` text, in `~/Development/sun-dl/2026-12-05/{ncr,amd,nbsd}/`)
 - **[P29]** The boot PROM 2.9 itself: what it asks of a device (the host runner's `SUN_IO`), its device tree's attributes (`.attributes` at `ok`)
 - **[AMD]** AMD's Am79C30A data sheet, 1992 AMD Telecommunications Products pp. 3-5 on: http://bitsavers.trailing-edge.com/components/amd/_dataBooks/1992_AMD_Telecommunications_Products.pdf (a copy and its text with NetBSD's `am7930.c`, `am7930reg.h`, `audioamd.c` in `~/Development/sun-dl/2026-12-05/amd79c30/`)
-- **[S414]** SunOS 4.1.4 itself (its CD, `format.dat` 1.32, the kernel's messages): what its drivers ask (traced 2026-12-05)
+- **[S414]** SunOS 4.1.4 itself (its CD, `format.dat` 1.32, the kernel's messages): what its drivers ask (traced 2026-12-05); its GENERIC /vmunix's code where a trace wasn't enough (the mouse's `ms` module, 2026-12-05: disassembled with the a.out's symbols)
+- **[FC2]** Sun's "Writing FCode 2.0 Programs" (801-5123), https://docs.oracle.com/cd/E19957-01/801-5123-10/ (chapter 3, the binary format; chapter 7, display devices and their sample drivers; appendix D, OpenBoot 1 restrictions)
+- **[NBK]** NetBSD's keyboard, mouse and framebuffer drivers, as documentation: `sys/dev/sun/kbd_reg.h`, `kbdsun.c`, `kbd_tables.c` (keymap_s4), `ms.c`, `btreg.h`, `bwtworeg.h`, `sys/dev/sbus/bwtwo_sbus.c`; OpenBSD's `sys/dev/sbus/bwtwo.c` (copies in the session's scratch, 2026-12-05)
 
 ## CPU
 
@@ -443,14 +445,107 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   card is invisible to the PROM and to SunOS and NetBSD (they attach from
   the PROM's device tree). An emulator can bring FCode of its own (OpenBoot
   1 FCodes only on 1.x PROMs: ~13 KB of dictionary, 8 device nodes).
-- bwtwo (FCode ROM 501-1561), cgthree (501-1415): ID at 0, control at
-  0x400000 (Bt458 DAC registers, control, status with the monitor sense,
-  cursor, 12 bytes of timing), memory at 0x800000; 1152 x 900 by default
-  [NB sys/dev/sun/bwtworeg.h, cgthreereg.h, btreg.h]. (The PM draft orders
-  the control block the other way: NetBSD's, which drives real cards, is
-  taken.)
+- bwtwo, cgthree: the FCode PROM at 0, control at 0x400000 (Bt458 DAC
+  registers, control, status with the monitor sense, cursor, 12 bytes of
+  timing), memory at 0x800000; 1152 x 900 by default [NB
+  sys/dev/sun/bwtworeg.h, cgthreereg.h, btreg.h]. (The PM draft orders the
+  control block the other way: NetBSD's, which drives real cards, is
+  taken.) Ours: below, "SBus slot 3".
+- The PROM 2.9 takes FCode only from a plug-in slot: a card answering
+  0xFE (the old 4-byte ID, which slot 0's S4-DMA has) gets "Invalid FCode
+  start byte" (tried 2026-12-05) [P29]; the SBus B.0 spec too: 0xFD or
+  0xF0-0xF3, else the slot is ignored [SBUS ch. 5].
 - No freely licensed sun4c firmware exists; Sun's PROM images and SunOS 4.x
   are proprietary (OpenBIOS's sparc32 port is sun4m, QEMU's).
+
+## SBus slot 3: a framebuffer card, the bwtwo [SBUS; FC2; NB; P29; S414]
+
+- **Our own FCode, not a dump** (2026-12-05): the card needs FCode (above),
+  and an FCode program of ours ships with the emulator (MIT), so nobody
+  needs a copyrighted card ROM (MAME has two bwtwo dumps, 525-1081-01 32 KB
+  and 525-1124-01 2 KB: not used). `tools/fcode/bwtwo.fth`, tokenized by
+  `tools/fcode.py` into `components/sun4c/fcode_bwtwo.h` (549 bytes),
+  written from the SBus B.0 spec's appendix C (every FCode's byte: one byte
+  0x10-0xFF, two bytes for tables 1 and 2, `fb1-install` 01 7B) and [FC2]
+  (the header: version1 0xFD, a reserved byte, the body's 16-bit sum, the
+  image's length with its header; local FCodes from 0x800; the display
+  sample's install/remove/selftest pattern). OpenBoot 1 FCodes only
+  ([FC2] appendix D's "Style 1": `map-sbus`, `free-virtual` in reverse
+  order, 16 properties at most), so PROMs 1.x should take it too (not
+  tried). Branch offsets count from the offset byte (the 1275 tokenizers').
+- What it makes [P29] (`cd /sbus/bwtwo` `.attributes`): name bwtwo,
+  device_type display, model esp32sun,bwtwo, reg 3 0 0x820000 (from the
+  card's base: NetBSD's and OpenBSD's drivers add 0x400000 and 0x800000 to
+  the first entry's offset [NBK]), interrupts 5 (SBus), intr 7 0 (the
+  PROM's `intr` turns SBus level 5 into the CPU's 7: the PM's "7 video"),
+  width 1152, height 900, depth 1, linebytes 144; at install `address`
+  (the PROM's mapping of the memory: NetBSD uses it for its console) and
+  the PROM's character-set. The install maps 32 bytes of registers and 128
+  KB of memory, `default-font set-font`, `fb1-install` (1152 900 96 40:
+  the PROM puts 80 x 34 cells at x 96, y 75), video on (control 0x60).
+- The registers (NetBSD's struct fbcontrol [NBK]): 32 bytes repeated
+  through 0x400000-0x7FFFFF; +0x10 control (7 interrupt enable, 6 video, 5
+  timing, 4 cursor, 3-2 crystal, 1-0 divisor), +0x11 status (7 interrupt,
+  6-4 monitor sense: 3 for 1152 x 900, 3-0 ID: 2 mono; read 0x32), +0x12
+  and +0x13 the cursor's start and end, +0x14 12 bytes of timing; the DAC's
+  16 bytes at +0 kept (no DAC on a bwtwo). The memory: 900 lines of 144
+  bytes, a 1 bit black, 128 KB repeated to 0xBFFFFF, nothing above.
+- The vertical retrace at 66 Hz sets the status's bit 7 and interrupts
+  while the control's interrupt enable is set; clearing the enable clears
+  it (assumed: the cgthree driver's way, the documents say nothing).
+- SunOS 4.1.4's GENERIC attaches it: "bwtwo0 at SBus slot 3 0x0 pri 7",
+  /dev/fb and /dev/bwtwo0, its console on it through the PROM, SunView on
+  it (2026-12-05, sdlsun and the host runner) [S414].
+- Emulated (`sbusfb.c`): the above; the memory is the host's block (PSRAM
+  on the board) with a 16-bit key a line for the screen, read through the
+  machine's translation caches, written through the slow path (each write
+  moves its line's key). Not: the cursor compare, the timing registers'
+  effect.
+
+## The Type 4 keyboard and the mouse [NBK; S414; P29]
+
+- On the keyboard/mouse SCC (0xF0000000): channel A the keyboard, B the
+  mouse [PM 4.2.1.1], both at 1200 baud (the PROM and SunOS set time
+  constant 126 at 4.9152 MHz, x16 [P29, S414]).
+- The keyboard [NBK kbd_reg.h]: commands 1 reset, 2/3 bell on/off, 0x0A/0x0B
+  click on/off, 0x0E the LEDs (a byte follows: 1 Num Lock, 2 Compose, 4
+  Scroll Lock, 8 Caps Lock), 0x0F the layout; answers 0xFF then the type (4)
+  to a reset, 0xFE then the DIP switches to the layout; keys 1-0x7D down,
+  | 0x80 up, 0x7F once all are up, 0x7E an error. The stations by the
+  Type 4's layout (keymap_s4 [NBK]; its T5_ entries are the Type 5's keys).
+  L1 (Stop, 1) with A (77): the abort, in the PROM and SunOS. With it the
+  PROM says "Keyboard Present" and takes its input from it.
+- Emulated (`sunkbd.c`): all of the above; a reset answers 0xFF 4, the keys
+  held, 0x7F (none held) at once; the LED byte, bell and click kept (no
+  sound yet); unknown commands ignored. HID usages to stations: the arrows
+  as the Type 4's keypad R8/R10/R12/R14, Home/PgUp/End/PgDn R7/R9/R13/R15,
+  Insert the keypad's 0, the GUI keys the diamonds (Meta), right Alt
+  Alt Graph, Application Compose, HID's Stop/Again/Menu/Undo/Select/Copy/
+  Execute/Paste/Find/Cut/Help as Sun's USB keyboards map them (L1-L10,
+  Help); Pause is the hosts' Stop-A.
+- The mouse (Mouse Systems' format [NBK ms.c]): 0x80 | the buttons (4 left,
+  2 middle, 1 right; pressed 0), dx, dy, dx, dy (signed, y up; the second
+  pair the moves since the first); sent only when something changed.
+- **SunOS finds the mouse's speed by its garbage** [S414, its `ms` module]:
+  `mouseconfig()` links zs1's channel B with `ms` pushed under consms
+  (/dev/mouse, major 13) at boot; msopen starts at B9600 with a probe on and
+  wants 48 samples before passing any; a break (M_BREAK from zs, after some
+  characters counted) steps it 9600 -> 4800 (24 samples) -> 1200 (8), an
+  ioctl to zs each time (time constants 30, 126 seen); samples taken during
+  a probe are thrown away. A real 1200-baud mouse on the faster line gives
+  garbage characters and breaks, which is what moves the probe on: a line
+  that hands over clean bytes at any speed leaves ms at 9600 for 48
+  packets, and SunView's pointer doesn't move (2026-12-05, found by
+  tracing the zs accesses (`SUN_IO`), then the kernel's msrput/msinput/
+  msrserv/msopen).
+- Emulated: the mouse sends at 1200 baud; with its channel at another
+  speed (worked out from WR4, WR11, WR12-14: the BRG from PCLK) a packet
+  arrives as one garbage character (0xF8, what a 4800-baud receiver makes
+  of a lone 1200-baud zero bit) and then a break to the packet's end (its
+  50 bits): the probe reaches 1200 after two moves, then eight packets go
+  to the probe, then the pointer follows. Nothing is sent while the
+  channel's receiver is off (moves dropped, as a real mouse's bytes would
+  be). Not modelled: the exact characters a mismatched receiver assembles.
 
 ## Other emulators (to compare with, not copied)
 
@@ -461,6 +556,12 @@ with its PROM 2.9 and the cgthree/bwtwo FCode ROMs, NetBSD documented.
 QEMU: sun4c removed in 2013, sun4m only.
 
 ## Open questions
+
+The framebuffer (2026-12-05): the real bwtwo's reg size and model string
+(ours: 0x820000, "esp32sun,bwtwo"), what its status register's ID nibble
+holds on an SBus card (2 taken), how its vertical retrace interrupt is
+cleared, and what it decodes above 128 KB of memory; the Type 4's reset
+timing (answered at once here) and what it does with unknown commands.
 
 The 82072's board wiring: its RDY input (taken as the drive's presence),
 write protect without a diskette (taken as protected), whether a reset

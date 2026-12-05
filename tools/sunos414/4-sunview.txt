@@ -1,0 +1,16 @@
+# SunView's user software onto the installed disk (Mini_install has only
+# its links): the CD in sr0, root's shell on ttya, SUNVIEW_USERS unpacked
+# into /usr (the tools, fonts, defaults, icons, libsuntool, libsunwindow);
+# the console's terminal type made sun (suninstall wrote vt100); halt.
+# Each step waits for the shell's prompt (a bare # would match the motd's
+# "#2", and tset flushes what's typed ahead of .login)
+ARP/RARP send failed|\B|500
+(new command mode)|n|1000
+|\r|6000
+ok |boot disk\r|500
+login:|root\r|1000
+ss1\# |mkdir -p /cdrom; mount -r -t hsfs /dev/sr0 /cdrom; ls /cdrom/export/exec\r|1000
+ss1\# |cd /usr\r|500
+ss1\# |tar xpf /cdrom/export/exec/sun4_sunos_4_1_4/sunview_users; ls bin/sunview1 | wc -l; ls include/images\r|1000
+ss1\# |cd /; umount /cdrom; sed '/^console/s/vt100/sun/' /etc/ttytab > /tmp/tt; cp /tmp/tt /etc/ttytab\r|1000
+ss1\# |grep '^console' /etc/ttytab; df /usr; sync; halt\r|1000

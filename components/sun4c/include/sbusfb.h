@@ -64,6 +64,7 @@ typedef struct {
     uint16_t *line_key;             /* ... and the lines' keys after the memory */
     uint32_t vram_mask;
     uint16_t epoch;                 /* moves on when every line changes (video on or off) */
+    uint32_t version;               /* moves on with every write to the memory */
     uint8_t regs[32];
     bool intr;
     uint64_t next_vbl;              /* the next vertical retrace */
@@ -106,6 +107,7 @@ static inline uint8_t *sbusfb_vram_at(const sbusfb_t *fb, uint32_t offset)
 static inline void sbusfb_vram_written(sbusfb_t *fb, uint32_t offset)
 {
     uint32_t line = (offset & fb->vram_mask) / SBUSFB_BW2_LINEBYTES;
+    fb->version++;
     if (line < SBUSFB_HEIGHT) {
         fb->line_key[line]++;
     }
@@ -121,6 +123,12 @@ static inline bool sbusfb_video(const sbusfb_t *fb)
  * monochrome screens; black with the video off
  */
 void sbusfb_render_line(const sbusfb_t *fb, int y, uint16_t *dst);
+/* A number that changes whenever the picture does */
+static inline uint32_t sbusfb_signature(const sbusfb_t *fb)
+{
+    return fb->version + ((uint32_t)fb->epoch << 24);
+}
+
 /* A key for line y that changes whenever the line's picture does */
 static inline uint32_t sbusfb_line_key(const sbusfb_t *fb, int y)
 {

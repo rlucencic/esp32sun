@@ -35,6 +35,8 @@
  *                      looking at the screen's text too (its last three lines with
  *                      text, read in the console's font: the PROM's and SunOS's)
  *   SUN_FBDUMP=<file>  the framebuffer's picture at the end (PBM)
+ *   SUN_MOUSE=<ms>:<dx>,<dy>,<buttons>[;...]   the mouse at those times (x right, y down;
+ *                      buttons 1 left, 2 right, 4 middle)
  *   SUN_FBTEXT         the screen's text printed at the end
  *
  * ttya's output goes to stdout as it's sent (the traces too).
@@ -272,13 +274,10 @@ static void fb_dump(const char *path)
     fclose(f);
 }
 
-/* A character typed on the Type 4 keyboard (US): its keys pressed and
- * released, each a byte at 1200 baud (the SCC's queue paces them); the
- * machine runs between keys so the queue never overflows
+/* A character typed on the Type 4 keyboard (US: sunkbd_from_ascii()): its
+ * keys pressed and released, each a byte at 1200 baud (the SCC's queue
+ * paces them); the machine runs between keys so the queue never overflows
  */
-static const char s_us_plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\033\b\t -=[]\\\002;'`,./";
-static const char s_us_shift[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\033\b\t _+{}|\002:\"~<>?";
-
 static void kbd_type(char c)
 {
     if (c == '\001') {                                 /* Stop-A */
@@ -290,19 +289,11 @@ static void kbd_type(char c)
         sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 40000 * s_m.clk_us);
         return;
     }
-    if (c == '\n') {
-        c = '\r';
+    bool shift;
+    int key = sunkbd_from_ascii(c, &shift);
+    if (!key) {
+        return;
     }
-    const char *p = strchr(s_us_plain, c);
-    bool shift = false;
-    if (!p || !c) {
-        p = strchr(s_us_shift, c);
-        shift = true;
-        if (!p || !c) {
-            return;
-        }
-    }
-    int key = sunkbd_from_hid((uint8_t)(0x04 + (shift ? p - s_us_shift : p - s_us_plain)));
     if (shift) {
         sun4c_key(&s_m, 99, true);
     }
@@ -312,6 +303,24 @@ static void kbd_type(char c)
         sun4c_key(&s_m, 99, false);
     }
     sun4c_run(&s_m, sparc_clk(&s_m.cpu) + (shift ? 40000 : 25000) * s_m.clk_us);
+}
+
+/* SUN_MOUSE's entries */
+static struct { double ms; int dx, dy, b; } s_mouse[64];
+static int s_mouse_n, s_mouse_next;
+
+static void parse_mouse(const char *spec)
+{
+    while (spec && *spec && s_mouse_n < 64) {
+        double ms;
+        int dx, dy, b, n = 0;
+        if (sscanf(spec, "%lf:%d,%d,%d%n", &ms, &dx, &dy, &b, &n) < 4) {
+            break;
+        }
+        s_mouse[s_mouse_n++] = (typeof(s_mouse[0])){ ms, dx, dy, b };
+        spec = strchr(spec + n, ';');
+        spec = spec ? spec + 1 : NULL;
+    }
 }
 
 /* SUN_TYPE's entries */
@@ -506,6 +515,7 @@ int main(int argc, char **argv)
     }
     s_stop_error = getenv("SUN_STOP_ERROR") != NULL;
     parse_type(getenv("SUN_TYPE"));
+    parse_mouse(getenv("SUN_MOUSE"));
 
     sun4c_config_t cfg = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = logger, .serial_tx = serial_tx,
                            .nvram = s_nvram, .time_now = host_time };
@@ -663,6 +673,17 @@ int main(int argc, char **argv)
             if (script_at && script_at < to) {
                 to = script_at;
             }
+        }
+        if (s_mouse_next < s_mouse_n) {
+            uint64_t at = (uint64_t)(s_mouse[s_mouse_next].ms * 1000.0 * s_m.clk_us);
+            if (at <= sparc_clk(&s_m.cpu)) {
+                sun4c_mouse(&s_m, s_mouse[s_mouse_next].dx, s_mouse[s_mouse_next].dy, (uint8_t)s_mouse[s_mouse_next].b);
+                fprintf(stderr, "[%10.3f ms] mouse %d,%d,%d (%u packets)\n", (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0,
+                        s_mouse[s_mouse_next].dx, s_mouse[s_mouse_next].dy, s_mouse[s_mouse_next].b, (unsigned)s_m.mouse.packets);
+                s_mouse_next++;
+                continue;
+            }
+            to = at < to ? at : to;
         }
         if (s_type_next < s_type_n) {
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);

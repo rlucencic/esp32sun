@@ -213,6 +213,8 @@ typedef struct sun4c {
     bool kbd_present;               /* the keyboard and mouse plugged in (with a framebuffer) */
     sunkbd_t kbd;                   /* the Type 4 keyboard (the SCC's channel A at 0xF0000004) */
     sunmouse_t mouse;               /* the mouse (channel B at 0xF0000000) */
+    uint64_t mouse_break_at;        /* a garbled packet's break on the mouse's line starts ... */
+    uint64_t mouse_break_end;       /* ... and ends (0: none) */
     uint8_t kbd_out[32];            /* the keyboard's answers on their way to the SCC */
     uint8_t kbd_head, kbd_tail;
     /* Type 1 accesses (as 0xFxxxxxxx) logged between these: 0 none */

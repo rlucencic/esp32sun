@@ -116,3 +116,8 @@ wait_tx:
 
 dacc:
     DACC_HANDLER
+
+    .org 0x2000                             /* (machine_test idles the CPU here afterwards) */
+idle:
+    ba idle
+    nop

@@ -156,6 +156,23 @@ int main(int argc, char **argv)
         check(b[0] == 0x83 && b[1] + b[3] == 10 && (int8_t)b[2] + (int8_t)b[4] == 5,
               "mouse: left button (0x83), 10 right, 5 up in two pairs");
         check(scc_char(Z8530_B, 20) == -1, "mouse: nothing more");
+        /* the line at 9600 (time constant 14): the mouse's 1200 baud arrives as garbage,
+         * a character, then a break to the packet's end (SunOS steps its speed on it) */
+        z8530_t *scc = &s_m.scc[0];
+        s_m.cpu.error_mode = false;                         /* the CPU idling (t_kbd's idle) so events run */
+        s_m.cpu.pc = 0x2000;
+        s_m.cpu.npc = 0x2004;
+        sparc_flush_fetch(&s_m.cpu);
+        z8530_write(scc, Z8530_B, false, 12, sparc_clk(&s_m.cpu));
+        z8530_write(scc, Z8530_B, false, 14, sparc_clk(&s_m.cpu));
+        sun4c_mouse(&s_m, 3, 0, 0);
+        check(scc_char(Z8530_B, 5) == 0xF8, "mouse at 9600: a garbage character (0xF8)");
+        uint64_t t0 = sparc_clk(&s_m.cpu);
+        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 3000 * s_m.clk_us);
+        check(scc->ch[Z8530_B].brk && s_m.mouse_break_end > t0, "mouse at 9600: then a break");
+        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 45000 * s_m.clk_us);
+        check(!scc->ch[Z8530_B].brk && !s_m.mouse_break_end && scc_char(Z8530_B, 5) == -1,
+              "mouse at 9600: the break over after the packet's 50 bits, nothing else");
     }
     sun4c_config_t none = { .model = SUN4C_SS1, .prom = s_prom, .cache_ram = s_cache_ram, .log = quiet };
     sun4c_init(&s_m, &none);

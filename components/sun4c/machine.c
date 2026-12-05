@@ -150,7 +150,12 @@ static void plan_events(sun4c_t *m)
     uint64_t l = am7990_next_event(&m->lance);
     t = l < t ? l : t;
     uint64_t v = sbusfb_next_event(&m->fb);
-    m->next_event = v < t ? v : t;
+    t = v < t ? v : t;
+    if (m->mouse_break_end) {
+        uint64_t b = m->mouse_break_at ? m->mouse_break_at : m->mouse_break_end;
+        t = b < t ? b : t;
+    }
+    m->next_event = t;
 }
 
 static void kbd_flush(sun4c_t *m);
@@ -180,6 +185,14 @@ static void events(sun4c_t *m)
         sbusfb_sync(&m->fb, sparc_clk(&m->cpu));
     }
     if (m->kbd_present) {
+        if (m->mouse_break_at && sparc_clk(&m->cpu) >= m->mouse_break_at) {
+            m->mouse_break_at = 0;
+            z8530_set_lines(&m->scc[0], Z8530_B, true, true, true, sparc_clk(&m->cpu));
+        }
+        if (m->mouse_break_end && !m->mouse_break_at && sparc_clk(&m->cpu) >= m->mouse_break_end) {
+            m->mouse_break_end = 0;
+            z8530_set_lines(&m->scc[0], Z8530_B, true, true, false, sparc_clk(&m->cpu));
+        }
         kbd_flush(m);
         mouse_pump(m);
     }
@@ -308,7 +321,9 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
  * the keyboard's answers to the SCC's bytes wait in kbd_out until the SCC
  * isn't in the middle of its own sync; the mouse's next packet goes when
  * its line is free (its receiver queue empty), nothing while its receiver
- * is off (nobody listening: the moves are lost, as on the machine) ---- */
+ * is off (nobody listening: the moves are lost, as on the machine), a
+ * break instead while the line is set to another speed than the mouse's
+ * 1200 baud ---- */
 
 static void kbd_send(void *ctx, uint8_t byte)
 {
@@ -332,16 +347,50 @@ static void mouse_send(void *ctx, uint8_t byte)
     z8530_receive(&m->scc[0], Z8530_B, byte, sparc_clk(&m->cpu));
 }
 
+/* The mouse channel's receive speed (bits a second) from its registers:
+ * the baud rate generator from PCLK over the clock mode; 0 for any other
+ * clock (Zilog's SCC manual: BRG out = clock / (2 (TC + 2)))
+ */
+static uint32_t mouse_line_bps(const sun4c_t *m)
+{
+    const z8530_channel_t *c = &m->scc[0].ch[Z8530_B];
+    static const uint8_t mult[4] = { 1, 16, 32, 64 };
+    if ((c->wr[11] & 0x60) != 0x40 || (c->wr[14] & 0x03) != 0x03) {
+        return 0;
+    }
+    uint32_t tc = (uint32_t)c->wr[13] << 8 | c->wr[12];
+    return m->scc[0].cfg.pclk / (2 * (tc + 2)) / mult[c->wr[4] >> 6];
+}
+
 static void mouse_pump(sun4c_t *m)
 {
     const z8530_channel_t *c = &m->scc[0].ch[Z8530_B];
-    if (!m->mouse.pending) {
+    if (!m->mouse.pending || m->mouse_break_end) {
         return;
     }
     if (!(c->wr[3] & 0x01)) {
         sunmouse_drop(&m->mouse);
     } else if (c->rx_head == c->rx_tail) {
-        sunmouse_send(&m->mouse);
+        uint32_t bps = mouse_line_bps(m);
+        if (bps >= SUNMOUSE_BPS * 95 / 100 && bps <= SUNMOUSE_BPS * 105 / 100) {
+            sunmouse_send(&m->mouse);
+        } else {
+            /* the mouse's 1200 baud on a line at another speed: garbage. A
+             * faster receiver assembles a character from a lone zero bit
+             * (0xF8 at 4800: a start bit and three zeros) and sees the
+             * longer runs of zeros as breaks: a character, then a break to
+             * the packet's end (its 50 bits). SunOS's ms module counts such
+             * characters and steps its speed (9600, 4800, 1200) on a break */
+            uint64_t now = sparc_clk(&m->cpu);
+            uint32_t char_clocks = m->info->cpu_hz / (bps ? bps : SUNMOUSE_BPS) * 10;
+            sunmouse_garble(&m->mouse);
+            z8530_receive(&m->scc[0], Z8530_B, 0xF8, now);
+            m->mouse_break_at = now + 2 * (uint64_t)char_clocks;
+            m->mouse_break_end = now + (uint64_t)m->info->cpu_hz * 50 / SUNMOUSE_BPS;
+            if (m->mouse_break_end <= m->mouse_break_at) {
+                m->mouse_break_end = m->mouse_break_at + char_clocks;
+            }
+        }
     }
 }
 
@@ -1248,6 +1297,7 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     am7990_reset(&m->lance, sparc_clk(&m->cpu));
     sbusfb_reset(&m->fb, sparc_clk(&m->cpu));
     m->kbd_head = m->kbd_tail = 0;
+    m->mouse_break_at = m->mouse_break_end = 0;
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
         m->counter[i] = (sun4c_counter_t){ .base_clk = sparc_clk(&m->cpu), .base_val = 1 };
         counter_plan(m, &m->counter[i]);

@@ -141,6 +141,33 @@ int sunkbd_from_hid(uint8_t usage)
     return 0;
 }
 
+/* ASCII on a US layout: the HID usages from 0x04 (a-z, 1-0, Return,
+ * Escape, Backspace, Tab, Space, - = [ ] \\, (non-US #), ; ' ` , . /),
+ * plain and shifted
+ */
+static const char s_plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\033\b\t -=[]\\\002;'`,./";
+static const char s_shift[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\033\b\t _+{}|\002:\"~<>?";
+
+int sunkbd_from_ascii(char c, bool *shift)
+{
+    if (c == '\n') {
+        c = '\r';
+    }
+    if (c == 0 || c == '\002') {
+        return 0;
+    }
+    const char *p = strchr(s_plain, c);
+    *shift = p == NULL;
+    if (!p) {
+        p = strchr(s_shift, c);
+    }
+    if (c == 0x7F) {
+        *shift = false;
+        return 66;                                      /* Delete */
+    }
+    return p ? sunkbd_from_hid((uint8_t)(0x04 + (p - (*shift ? s_shift : s_plain)))) : 0;
+}
+
 /* ---- The mouse ---- */
 
 void sunmouse_init(sunmouse_t *ms, const sunmouse_config_t *cfg)
@@ -164,6 +191,12 @@ static int8_t take(int *v)
     return (int8_t)n;
 }
 
+static void garble_sink(void *ctx, uint8_t byte)
+{
+    (void)ctx;
+    (void)byte;
+}
+
 bool sunmouse_send(sunmouse_t *ms)
 {
     if (!ms->pending || !ms->cfg.send) {
@@ -183,7 +216,16 @@ bool sunmouse_send(sunmouse_t *ms)
     ms->cfg.send(ms->cfg.ctx, (uint8_t)y2);
     ms->sent_buttons = ms->buttons;
     ms->pending = ms->dx || ms->dy;
+    ms->packets++;
     return true;
+}
+
+void sunmouse_garble(sunmouse_t *ms)
+{
+    sunmouse_send_fn send = ms->cfg.send;
+    ms->cfg.send = garble_sink;
+    sunmouse_send(ms);
+    ms->cfg.send = send;
 }
 
 void sunmouse_drop(sunmouse_t *ms)

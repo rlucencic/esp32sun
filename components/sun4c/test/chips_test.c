@@ -1678,6 +1678,11 @@ static void kbd_tests(void)
           sunkbd_from_hid(0x51) == 113 && sunkbd_from_hid(0x60) == 69, "kbd: the arrows as R8, R10, R12, R14 (KP 8 too)");
     check(sunkbd_from_hid(0x78) == 1 && sunkbd_from_hid(0x7E) == 95 && sunkbd_from_hid(0x75) == 118,
           "kbd: HID Stop (L1), Find (L9), Help");
+    bool sh;
+    check(sunkbd_from_ascii('a', &sh) == 77 && !sh && sunkbd_from_ascii('A', &sh) == 77 && sh &&
+          sunkbd_from_ascii('\n', &sh) == 89 && !sh && sunkbd_from_ascii('|', &sh) == 88 && sh &&
+          sunkbd_from_ascii('~', &sh) == 42 && sh && sunkbd_from_ascii('#', &sh) == 32 && sh &&
+          sunkbd_from_ascii('\x80', &sh) == 0, "kbd: ASCII a, A, newline, |, ~, # (shift 3), nothing for 0x80");
     check(sunkbd_from_hid(0xE0) == 76 && sunkbd_from_hid(0xE1) == 99 && sunkbd_from_hid(0xE5) == 110 &&
           sunkbd_from_hid(0xE3) == 120 && sunkbd_from_hid(0x63) == 50 && sunkbd_from_hid(0x80) == 0,
           "kbd: Control, the Shifts, Meta, KP ., nothing for 0x80");

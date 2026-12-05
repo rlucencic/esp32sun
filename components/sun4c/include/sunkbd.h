@@ -12,10 +12,14 @@
  * Keys by their station number (1-0x7D): pressed n, released n | 0x80,
  * 0x7F (idle) once every key is up. L1 (Stop) and A together: the abort.
  *
- * The mouse (Mouse Systems' five bytes): 0x80 | the buttons (bit 2 left, 1
- * middle, 0 right; a pressed button 0), then two pairs of moves (x right,
- * y up, signed bytes), the second the moves since the first; a packet only
- * when something changed, the next once the line has carried the last.
+ * The mouse (Mouse Systems' five bytes at 1200 baud): 0x80 | the buttons
+ * (bit 2 left, 1 middle, 0 right; a pressed button 0), then two pairs of
+ * moves (x right, y up, signed bytes), the second the moves since the
+ * first; a packet only when something changed, the next once the line has
+ * carried the last. On a line set to another speed the packet arrives as
+ * garbage: the machine gives the receiver a break for its length instead
+ * (SunOS's ms module finds the mouse's speed by those breaks: 9600, 4800,
+ * then 1200 baud).
  *
  * Platform independent; the bytes go out through `send` (the SCC's
  * receiver: they land at the line's rate).
@@ -62,10 +66,17 @@ void sunkbd_release_all(sunkbd_t *k);
  * Application key Compose
  */
 int sunkbd_from_hid(uint8_t usage);
+/* The station that types an ASCII character on a US Type 4 (0: none), and
+ * whether it wants Shift; '\n' is Return
+ */
+int sunkbd_from_ascii(char c, bool *shift);
+#define SUNKBD_SHIFT_L      99
+
+typedef void (*sunmouse_send_fn)(void *ctx, uint8_t byte);
 
 typedef struct {
     void *ctx;
-    void (*send)(void *ctx, uint8_t byte);
+    sunmouse_send_fn send;
 } sunmouse_config_t;
 
 typedef struct {
@@ -74,6 +85,7 @@ typedef struct {
     uint8_t buttons;                /* 1 left, 2 right, 4 middle (the runtime's) */
     uint8_t sent_buttons;
     bool pending;
+    uint32_t packets;               /* sent (the status's) */
 } sunmouse_t;
 
 void sunmouse_init(sunmouse_t *ms, const sunmouse_config_t *cfg);
@@ -85,3 +97,6 @@ void sunmouse_input(sunmouse_t *ms, int dx, int dy, uint8_t buttons);
 bool sunmouse_send(sunmouse_t *ms);
 /* Moves and button changes dropped (nobody listens: the receiver's off) */
 void sunmouse_drop(sunmouse_t *ms);
+/* A packet's worth sent where it can't be read (the line at another speed) */
+void sunmouse_garble(sunmouse_t *ms);
+#define SUNMOUSE_BPS        1200

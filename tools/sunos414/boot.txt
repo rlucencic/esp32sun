@@ -1,0 +1,5 @@
+# the installed disk: the PROM's monitor, boot disk, the login prompt
+ARP/RARP send failed|\B|500
+(new command mode)|n|1000
+|\r|6000
+ok |boot disk\r|500

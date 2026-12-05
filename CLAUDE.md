@@ -40,7 +40,13 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   1), Memory (8 or 16 MB: the PSRAM holds four 4 MB sets at most).
 - NVS namespace `sun`: `model`, `ram_mb`, `nvram` (the MK48T02's 2 KB; made
   with a new ID PROM when missing: 08:00:20 and three random bytes, a
-  random serial).
+  random serial); `sundisks` the drives.
+- The drives (since 2026-12-05): disk images in the SD card's `sun/`
+  folder (`.img`, `.iso`): sd0 (SCSI 3), sd1 (SCSI 1), the CD-ROM (SCSI
+  6), the floppy (1.44 MB or 720 KB images, by size). Blank disks of
+  format.dat's sizes (SUN0424 the default: the smallest that takes the
+  4.1.4 CD's miniroot in its swap). Installed SunOS 4.1.4:
+  `docs/sunos-install.md` (`boot disk` at `ok`).
 - `../esp32emu/tools/emu_console.py PORT info | profile <elf> | reset` with
   the IDF venv's Python (`-I`). Its `send` doesn't read answers: a reader
   that writes the command and reads for a while is needed for `Y`.
@@ -68,7 +74,8 @@ escapes), Pause sends the break.
 | `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets and the cache's tag and data RAMs in PSRAM, the machine's 72 KB in internal RAM), the PROM from its partition, the NVRAM in NVS, ttya to the screen's terminal, the log and the console, the keyboard into ttya, status |
 | `main/settings.c` | NVS `sun`: the model, the memory |
 | `components/sparc/` | The CPU: the SPARC integer unit (V7, V8's instructions an option), a disassembler; `test/`: assembled programs, a round trip through LLVM's assembler, a comparison with Unicorn (`make -C components/sparc/test test PYTHON=~/.venvs/unicorn/bin/python`). Speed (below): the current window's registers flat in `r[32]`, the code page's host pointer (`bus.fetch_page`, dropped by `sparc_flush_fetch()`), a countdown budget (`sparc_clk()` is the time), `attn` for the rare checks. `linker.lf` puts it in internal RAM on the board |
-| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA; the cache's RAMs the user's: `cfg.cache_ram`, `SUN4C_CACHE_RAM_BYTES`; `linker.lf` puts it in internal RAM), `sun4c_mmu.h`, the SCCs through esp32emu's `z8530` (shared with esp32sgi), `mk48t02.c` (NVRAM, clock, ID PROM), `i82072.c` (the floppy controller), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller), `am7990.c` (the LANCE), `sun4c.c` (models, known PROMs); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device) |
+| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches, SBus slot 0's decode, DVMA; the cache's RAMs the user's: `cfg.cache_ram`, `SUN4C_CACHE_RAM_BYTES`; `linker.lf` puts it in internal RAM), `sun4c_mmu.h`, the SCCs through esp32emu's `z8530` (shared with esp32sgi), `mk48t02.c` (NVRAM, clock from 1968, ID PROM), `i82072.c` (the floppy controller, diskette images), `am79c30.c` (the audio chip, no sound out yet), `s4dma.c` (slot 0's S4-DMA: the ID word, the SCSI DMA channel), `ncr53c90.c` (the ESP SCSI controller, an initiator to esp32emu's `components/scsi` targets), `am7990.c` (the LANCE), `diskcache.c` (a 64 KB window in front of a disk image for the hosts), `sun4c.c` (models, known PROMs, the drive types); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'` (`\r` Return, `\B` a break), `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device; `SUN_SD0`/`SUN_SD1`/`SUN_CD`/`SUN_FD` images; `SUN_SCRIPT=<file>` typing that waits for text on ttya, `SUN_UNTIL=<text>` ends the run, `SUN_SCREEN` prints a VT100 screen of ttya at the end, `SUN_NVRAM=<file>` keeps the NVRAM) |
+| `tools/sunos414/` | The SunOS 4.1.4 installation as `SUN_SCRIPT` files (`docs/sunos-install.md`) |
 | `roms/` | The boot PROM (Sun's, not distributed) |
 | `docs/` | The plan, the hardware reference |
 
@@ -104,6 +111,23 @@ escapes), Pause sends the break.
   and `.attributes` at `ok` gave the ESP's clock (25 MHz), which no
   document had (docs/hardware.md, [P29]). A device must answer the probe
   first.
+- **The software that ran on the machine outranks a data sheet's table**:
+  the 82072's 1987 sheet puts DUMPREG's PRETRK before EIS/FIFOTHR, and the
+  PROM 2.9's `boot floppy` refused it ("Floppy chip registers read back
+  incorrectly") until the order matched its CONFIGURE (the 82077's). The
+  same for the drive's unit: the PROM uses unit 1, SunOS unit 0, so the
+  drive answers any unit while the auxiliary register selects it.
+- **A bus phase the target holds still shows**: after ICCS the 53C90
+  keeps ACK, the target keeps BSY in message in; with the phase lines
+  read as 0 there the PROM never sent Message Accepted and every later
+  selection was illegal. Read what a driver checks before its next
+  command (`SUN_IO`).
+- **A whole OS installation runs as a script**: `SUN_SCRIPT`'s lines wait
+  for text on ttya and type, `SUN_SCREEN` shows curses forms
+  (suninstall), and disk image copies are the checkpoints between phases
+  (format and the miniroot; suninstall; the first boot): a mistake late
+  costs only its phase. A typed `|` in a script line is text (only a last
+  numeric field is the delay).
 
 ## Working with the user
 

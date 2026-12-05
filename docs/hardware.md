@@ -25,6 +25,8 @@ Sources:
 - **[LANCE]** AMD Am7990 LANCE Technical Manual (1986): http://bitsavers.trailing-edge.com/components/amd/Am7990/1986_Am7990_Local_Area_Network_Controller_LANCE_Technical_Manual.pdf (also there: `Am7990.pdf`, the data sheet, scanned without text, and the 08496A reference guide)
 - **[NBD]** NetBSD's drivers, as documentation: `sys/dev/sbus/esp_sbus.c`, `sys/dev/ic/ncr53c9x.c`, `ncr53c9xreg.h`, `lsi64854.c`, `am7990.c`, `lance.c` (copies of [NB]'s, with the data sheets and their `pdftotext -layout` text, in `~/Development/sun-dl/2026-12-05/{ncr,amd,nbsd}/`)
 - **[P29]** The boot PROM 2.9 itself: what it asks of a device (the host runner's `SUN_IO`), its device tree's attributes (`.attributes` at `ok`)
+- **[AMD]** AMD's Am79C30A data sheet, 1992 AMD Telecommunications Products pp. 3-5 on: http://bitsavers.trailing-edge.com/components/amd/_dataBooks/1992_AMD_Telecommunications_Products.pdf (a copy and its text with NetBSD's `am7930.c`, `am7930reg.h`, `audioamd.c` in `~/Development/sun-dl/2026-12-05/amd79c30/`)
+- **[S414]** SunOS 4.1.4 itself (its CD, `format.dat` 1.32, the kernel's messages): what its drivers ask (traced 2026-12-05)
 
 ## CPU
 
@@ -103,7 +105,7 @@ Sources:
 |---|---|---|
 | 0xF0000000 | Z8530 keyboard (channel A, +4/+6) and mouse (B, +0/+2) | 12 |
 | 0xF1000000 | Z8530 serial ports: B +0/+2, A +4/+6 (ttya) | 12 |
-| 0xF2000000 | MK48T02 (the PM: MK48T12, the same registers): 0x000-0x7D7 NVRAM, 0x7D8-0x7F7 ID PROM, 0x7F8 control, 0x7F9-0x7FF seconds to year (BCD) | - |
+| 0xF2000000 | MK48T02 (the PM: MK48T12, the same registers): 0x000-0x7D7 NVRAM, 0x7D8-0x7F7 ID PROM, 0x7F8 control, 0x7F9-0x7FF seconds to year (BCD, the year from 1968: NetBSD's mkclock.c "Our TOD clock year 0 represents 1968"; SunOS 4.1.4 writes 02 for 1970 [S414]) | - |
 | 0xF3000000 | Counters: counter 0, limit 0, counter 1, limit 1 (words) | 10, 14 |
 | 0xF4000000 | Memory (parity) error register | 15 |
 | 0xF5000000 | Interrupt register (byte) | - |
@@ -178,7 +180,31 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   "invalid" (257 tries with ours, which has no interrupt after a reset),
   SPECIFY 03 C2 33 (SRT 4 ms, HUT, HLT, non-DMA), CONFIGURE 13 64 5E 00
   (MOFF 6, MON 4, implied seeks, polling off, threshold 15), then on to
-  the SBus.
+  the SBus. `boot floppy` then: the same, DUMPREG compared with what it
+  wrote ("Floppy chip registers read back incorrectly" unless EIS/FIFOTHR
+  comes before PRETRK: the 1987 sheet's tables have them the other way,
+  the 82077's as the PROM wants), RECALIBRATE and SEEK on unit 1, READ
+  DATA C6 01 00 00 01 02 12 1B FF (MT: cylinder 0, both sides) with TC
+  after 18 KB (the auxiliary register's bit 2 set, then cleared).
+- The drive answers whatever unit a command names while the auxiliary
+  register's bit 3 selects it: the PROM uses unit 1, SunOS 4.1.4 unit 0
+  ("fd0: recalibrate failed (70 0 0)" when only unit 1 answered) [P29,
+  S414], NetBSD's sun4c driver unit 0 too (`fd.c`'s `fdmatch`, FDS the
+  select and the motor) [NB]. Eject: FEJ (bit 1) low while FDS (`fd.c`'s
+  `auxregbisc(AUXIO4C_FDS, AUXIO4C_FEJ)`) [NB]. The disk change line on
+  bit 4 [NB auxreg.h].
+- Emulated (2026-12-05, `i82072.c`): raw diskette images (1.44 MB at 500
+  kbit/s, 720 KB at 250) turning at 300 rpm, the track in the System 34
+  layout (146 bytes to the first sector; ID field, gap 2, data mark, 512
+  bytes, CRC, gap 3 sharing out the rest), READ DATA, READ DELETED, READ
+  TRACK, WRITE DATA, WRITE DELETED (a normal mark: an image keeps none),
+  READ ID, FORMAT TRACK (the image's sectors filled when the IDs fit it
+  and the rate is its own), non-DMA INT/RQM per the sheet (3-39), TC,
+  overrun and underrun, the missing sector after two index pulses (ND, WC,
+  MA), the wrong data rate (MA), write protect (NW), the result's ID by
+  the sheet's table (3-55). Not: the motor-on delay (MON), the head load
+  time (HLT), CRC errors (images have none), DMA (no DMA controller on
+  the SS1: DRQ goes nowhere, a DMA-mode transfer overruns).
 
 ## SBus slot 0: the S4-DMA gate array [S4 "S4-DMA" 11/2/88; PM 4.2.2.1]
 
@@ -271,15 +297,42 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   register cleared [N90 p. 46].
 - Emulated (2026-12-05, `ncr53c90.c`): the registers, the FIFO, the
   command register's stacking and gross errors, the resets, the SCSI bus
-  reset, stacked interrupts, the commands above with no other device on
-  the bus: a selection or reselection times out after arbitration, the
-  timeout and the abort delay; a target or initiator command is illegal
-  (the chip never connects); nobody selects it. Choices: the reserved
+  reset (the targets reset too), stacked interrupts; as an initiator to
+  esp32emu's SCSI targets: the selection sequences with their steps (N90
+  pp. 46-47: 0x18 and step 4, 3 when the target left the command phase
+  early, 2 not command phase, 1 after Select with ATN and Stop), Transfer
+  Information in every phase (53C90A p. 29: with DMA the counter, the FIFO
+  empty and the next REQ end it; without, a received byte ends it, every
+  message byte the last, ACK held with function complete; ATN dropped
+  before the last message out byte), ICCS (status and message into the
+  FIFO, 0x08, ACK held), Message Accepted (bus service at the next REQ,
+  or the disconnect 0x20 15-35 CLK after BSY), Transfer Pad, Set ATN, a
+  phase change ending a transfer early (bus service, the command register
+  cleared). The DMA port moves bytes through the S4-DMA while it takes
+  them, else waits for its `device_ready` (NetBSD writes the command
+  before EN_DMA). The transfer counter counts the DMA port's bytes. With
+  ACK held the phase lines read message in (the target keeps BSY): the
+  PROM reads them after ICCS and sends Message Accepted only then. Timing:
+  arbitration 3.4 us, a byte 333 ns (the sheet's "over 3.0 Mbytes per
+  second" asynchronous), the target's busy time (`busy_us`) before its
+  next phase, overlapping the data phase's bytes. Choices: the reserved
   read addresses (9-F) and bits read 0; the command after a Reset Chip
   that isn't a NOP runs too; a timeout of 0 times out at once; a clock
-  factor of 0 counts as 8. Not emulated: data phases and the DMA port
-  (no command reaches one without a target), parity, the test register's
-  forced modes, RESETO (not wired on the SS1, assumed).
+  factor of 0 counts as 8; a selection whose bytes run out while the
+  target still wants command bytes ends at step 4. Not emulated:
+  synchronous transfers (the offset is stored; the targets reject SDTR),
+  reselection (targets never disconnect), the chip as a target, parity,
+  the test register's forced modes, RESETO (not wired on the SS1,
+  assumed).
+- The drives [S414]: format.dat's SCSI disks by Sun's names (SUN0104 the
+  SS1's Quantum ProDrive 105S: ncyl 974, acyl 2, 6 heads, 35 sectors;
+  SUN0207, SUN0424, SUN1.0G), their size (ncyl + acyl) x heads x sectors;
+  `format` 4.1.4 doesn't read INQUIRY for the type (it asks). The PROM's
+  probe-scsi prints INQUIRY's vendor, product and revision run together
+  ("QUANTUM P105S 910-10-94xA.1"). The CD-ROM as Sun's Sony CDU-8012,
+  512-byte blocks. SunOS 4.1.4's esp driver: Select with ATN (IDENTIFY),
+  ICCS, Message Accepted; its sd driver reads the label ("sd0: <SUN0424
+  cyl 1151 alt 2 hd 9 sec 80>").
 - The PROM 2.9's sequence [P29] (traced 2026-12-05): the DMA's CSR read
   (0x80000080), RESET cleared; ESP Reset Chip, NOP, timeout 0x93, offset
   0, clock factor 5, configuration 7 (bus ID 7), the interrupt register
@@ -344,6 +397,29 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   send failed.  Check Ethernet cable and transceiver.", then again at
   longer intervals, as a real SS1 without a cable.
 
+## The audio chip: AMD Am79C30A [AMD; PM 4.2.1.9; NB]
+
+- At 0xF7201000, bytes A2-A0, level 13. The direct registers (Table 2): 0
+  the command register (write) and the interrupt register (read, cleared
+  by the read), 1 the data register, 2 DSR1, 3 DER, 4 the D channel's
+  buffers, 5 the Bb channel's (BBTB, BBRB), 6 the Bc channel's, 7 DSR2.
+  The command register selects an indirect register; its bytes then come
+  and go through the data register in Table 3's sequence (X and R
+  filters 16 bytes, the gains 2, groups: "perform 1-10" the MAP's 46
+  bytes). INIT (21H): 00 idle at reset, 01 active voice and data, bit 2
+  disables INT. The MUX's channel codes: Ba the audio processor 3, Bb 4;
+  NetBSD routes Bb<->Ba in MCR3 and enables the Bb interrupt in MCR4 bit
+  3: a byte each 125 us frame, to be serviced within 122.4 us.
+- SunOS 4.1.4's GENERIC kernel attaches it (audio0) from the PROM's
+  device tree: it wrote the chip with no probe, panicking on the timeout
+  while it was absent (2026-12-05).
+- Emulated (2026-12-05, `am79c30.c`): the registers, Table 3's byte
+  sequences, IR, INT and INIT's disable, the Bb frame (BBTB's byte to the
+  audio processor, BBRB silence 0xFF, IR bit 4) while INIT is active and
+  an MCR connects Ba and Bb. Not: sound out (the samples go to a callback
+  nobody takes yet), the ISDN side (no line: its status registers read
+  0, it never interrupts), the coefficients' effect.
+
 ## Firmware
 
 - Boot PROM (128K x 8 EPROM, U0837) [HBK PROM_BootPROM_Sun4c]: SS1
@@ -380,7 +456,15 @@ The 82072's board wiring: its RDY input (taken as the drive's presence),
 write protect without a diskette (taken as protected), whether a reset
 gives an interrupt the PROM's SENSE INTERRUPT loop drains (it tries 257
 times otherwise), and whether MON's index-pulse delay holds back seeks
-(taken as not: only the surface commands).
+(taken as not: only the surface commands); the density sense on the
+auxiliary register's bit 5 (reads 1).
+
+The clock (2026-12-05): the PROM 2.9 polls the MK48T02's seconds for
+~430 ms of emulated time after reset and restarts the clock at
+1968-01-01 when they don't change: on a real SS1 that window must be
+longer than a second, so the obio accesses to the NVRAM (or the loop's
+instructions) take longer there than here. Their wait states aren't
+documented.
 
 The IFLUSH pin's wiring; the SS1+'s SCSI chip; the ID PROM's date
 encoding; the MMU's contents at power-up; OpenBoot 1.x's console fallback;

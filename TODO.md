@@ -7,26 +7,60 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. SCSI disks (phase 5): targets on the 53C90's bus (raw images; the
-   selection answered, the initiator commands and the information
-   phases, data through the S4-DMA's channel, the disk command set),
-   then `boot disk` and SunOS 4.1.4's CD image. The PROM's boot already
-   selects targets 3 and 1 (now they time out).
+1. The drives on the Tab5 (built 2026-12-05, not flashed): the installed
+   SunOS 4.1.4 image (`docs/sunos-install.md`) in sd0, `boot disk` to the
+   login prompt; the SD card's speed through the 64 KB window
+   (`diskcache.h`), its flush every second; a blank disk made from the
+   setup screen; a diskette. The machine's size in internal RAM (it grew:
+   the 82072's sector, the audio chip).
 2. Speed on the Tab5 (below): the SCC's polling, then the question of a
    translating core as esp32ami's 68EC020 got.
-3. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
-   diskette: index pulses, sectors through the FIFO in non-DMA mode, the
-   terminal count): SunOS 4.0.3C's floppies.
-4. Check a real keyboard on the Tab5's terminal (typed through the
+3. Sound: the Am79C30A's samples (mu-law, 8 kHz) to the host (phase 6).
+4. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
+   move within ~430 ms (emulated) of reset: on a real SS1 that window is
+   over a second, so the obio accesses take longer there (their wait
+   states aren't documented). The host runner (emulated seconds) meets it
+   every boot, the board (the host's clock, 17-20% speed) shouldn't.
+5. Check a real keyboard on the Tab5's terminal (typed through the
    console's `T` so far, which takes the same queue).
-5. The older PROM 1.3 (1989-06-27, `~/Development/sun-dl/2026-12-05/rom/`,
-   known by its CRC since 2026-12-05) on the host: its memory probe, the
-   timer, its banner ("ROM Rev. 1.3"), then two things 2.9 never asked:
-   "The SCSI bus is hung.  Perhaps an external device is turned off." (its
-   SCSI check reads something of the 53C90's we answer differently: find
-   what with `SUN_IO=F8800000-F880003F`) and "Testing audio chip": the AMD
-   79C30A at 0xF7201000, absent (a timeout, "Data Access Exception", the
-   monitor). The audio chip is wanted anyway (phase 6's sound).
+6. The older PROM 1.3 (1989-06-27, `~/Development/sun-dl/2026-12-05/rom/`,
+   known by its CRC): "The SCSI bus is hung" (2026-12-05, with targets on
+   the bus): it never clears the S4-DMA CSR's RESET bit (it writes
+   0x800000A0 and 0x80000280 back with it), which the PM ("RESET remains
+   at 1, and must be set back to 0 by software to resume operation") and
+   S4 give as 1 after power-on, so the ESP stays held in reset; the PROM
+   1.3 must have met a DMA whose RESET read 0 after power-on: not in the
+   documents here. Then its "Synchronous Error Reg Test" prints "bad serr
+   reg" for 0-FF (it writes the bus error registers, which we keep read
+   only). Its audio test passes since the Am79C30A (2026-12-05).
+7. SCSI's message phases (when a driver needs them): a target goes to
+   MESSAGE OUT when the initiator holds ATN (SCSI-2 6.2.1), which
+   esp32emu's targets don't model (after IDENTIFY they go to COMMAND even
+   with ATN held: Select with ATN and Stop then an SDTR wouldn't reach
+   them). SunOS 4.1.4 and the PROM don't ask for it.
+
+## Storage (2026-12-05): SCSI, the floppy, SunOS 4.1.4 installed
+
+- The 53C90 as an initiator to esp32emu's SCSI targets (`components/scsi`):
+  the selection sequences, the information phases through the FIFO and the
+  DMA port, ICCS, Message Accepted (docs/hardware.md). The PROM's
+  probe-scsi lists the drives; `boot cdrom` boots SunOS 4.1.4's MUNIX.
+- Drives: format.dat's SUN0104/0207/0424/1.0G by size, the CD-ROM at 6,
+  the floppy; the host runner's `SUN_SD0`, `SUN_SD1`, `SUN_CD`, `SUN_FD`;
+  the boards' and sdlsun's drives (`sun/`), blank disks.
+- The 82072 with diskette images; the PROM's boot floppy reads SunOS
+  4.0.3c's install disk A (its boot program then wants PROM 1.x's boot
+  table: 4.0.3c needs PROM 1.x); SunOS 4.1.4's fd0 reads, writes 360 KB
+  and reads them back the same.
+- The Am79C30A (SunOS's GENERIC kernel attaches audio0) and the clock's
+  year from 1968.
+- **SunOS 4.1.4 installed** from its CD onto a blank SUN0424, Mini_install,
+  on the host runner (scripts in `tools/sunos414/`, the steps in
+  `docs/sunos-install.md`): it boots to `ss1 login:` on the host runner
+  and in sdlsun headless. The image (not in git):
+  `~/Development/sun-dl/2026-12-05/install/sunos414-sun0424.img`.
+- chips_test 205 (71 new over the day's work; each part shown to catch a
+  planted bug).
 
 ## The Tab5 (2026-12-05): SBus, the terminal, the faster CPU
 
@@ -221,9 +255,9 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
 
 5. **Storage and SunOS**: DMA, the 53C90, SCSI disks and a CD-ROM, `boot`,
    SunOS 4.1.4's installation from its CD image (4.0.3C's floppies need the
-   82072). Under way: the S4-DMA's channel and the 53C90 answer
-   (2026-12-05); no SCSI targets yet (the 53C90's data phases and DMA
-   port aren't modelled: no command reaches one without a target).
+   82072). Done on the PC 2026-12-05 ("Storage" above): SCSI targets, the
+   floppy, SunOS 4.1.4 installed to its login prompt. Left: the Tab5's
+   check (Next 1).
 
 6. **Graphics and input**: a framebuffer (an FCode PROM for it: a dump or
    our own), the Type 4 keyboard and the mouse.

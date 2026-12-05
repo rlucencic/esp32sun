@@ -1,0 +1,21 @@
+# 1: SunOS 4.1.4 from its CD (target 6) on a blank SUN0424 (target 3): the PROM's
+# monitor, boot cdrom, the miniroot menu, format (type SUN0424, the STANDARD
+# table, label), the miniroot into sd0b, its reboot
+ARP/RARP send failed|\B|500
+(new command mode)|n|1000
+|\r|6000
+ok |boot cdrom\r|500
+Enter a 1 or 2:|1\r
+Enter a 1, 2, or 3:|1\r
+format>|disk\r
+Specify disk (enter its number)|0\r
+Specify disk type (enter its number)|7\r
+format>|partition\r
+partition>|select\r
+Specify table (enter its number)|1\r
+partition>|print\r
+partition>|label\r
+continue?|y\r
+partition>|quit\r
+format>|quit\r
+Mini-root installation complete.|1\r|1000

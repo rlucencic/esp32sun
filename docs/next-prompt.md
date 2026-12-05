@@ -40,11 +40,17 @@ from sunplayground.com's SS1 page) in `~/Development/sun-dl/2026-12-05/rom/`
   - the MK48T02 NVRAM and clock (a new NVRAM gets an ID PROM);
   - the auxiliary register;
   - translation caches;
-  - the 82072 floppy controller (`i82072.c`, no diskette images yet);
+  - the 82072 floppy controller (`i82072.c`, diskette images: 1.44 MB,
+    720 KB);
+  - the Am79C30A audio chip (`am79c30.c`: no sound out yet);
   - SBus slot 0 (2026-12-05): Sun's S4-DMA (`s4dma.c`: the ID word, the
-    SCSI DMA channel), the NCR 53C90 ESP (`ncr53c90.c`, no SCSI targets:
-    selections time out) and the AMD Am7990 LANCE (`am7990.c`, no
-    network: every frame gets LCAR; internal loopback works).
+    SCSI DMA channel), the NCR 53C90 ESP (`ncr53c90.c`, an initiator to
+    esp32emu's `components/scsi` targets: disks at 3 and 1, the CD-ROM at
+    6) and the AMD Am7990 LANCE (`am7990.c`, no network: every frame gets
+    LCAR; internal loopback works).
+- **SunOS 4.1.4** installs from its CD image onto a blank SUN0424 and
+  boots to `ss1 login:` (host runner, sdlsun; `docs/sunos-install.md`,
+  `tools/sunos414/`); the drives in both glues (`sun/`).
 - **The PROM:** prints on ttya, sets its NVRAM defaults, passes its
   floppy and SBus probes ("dma esp sd st le"), prints its banner
   ("SPARCstation 1, No Keyboard / ROM Rev. 2.9, 16 MB memory installed
@@ -90,7 +96,9 @@ from sunplayground.com's SS1 page) in `~/Development/sun-dl/2026-12-05/rom/`
 
 ## The next tasks, in order
 
-1. **SCSI disks (phase 5)**: SCSI targets on the 53C90's bus.
+1. **Done 2026-12-05** (kept for the record): SCSI disks (phase 5), the
+   floppy, SunOS 4.1.4 installed; next is TODO.md's list (the drives on
+   the Tab5, speed, sound). What phase 5 asked:
    - What's missing in `ncr53c90.c`: a target answering the selection
      (the sequence steps of the select commands' tables, N90 pp. 45-46),
      the initiator commands (Transfer Information, Initiator Command

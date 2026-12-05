@@ -1,0 +1,17 @@
+# from the installed checkpoint: the PROM, boot disk, the first boot's questions
+ARP/RARP send failed|\B|500
+(new command mode)|n|1000
+|\r|6000
+ok |boot disk\r|500
+Enter choice (1, 2, or 3)|2\r|1000
+Press RETURN to begin the manual setup|\r|1000
+Hostname =>|ss1\r|1000
+Australia and New Zealand|       x|1500
+9 hours east of GMT|x|1500
+Yes, accept that as current time.|1\r|1000
+workstation is NOT attached to a network.|2\r|1000
+Accept the information as correct (y/n)?|y\r|1000
+Password =>|\r|1000
+Do you want to set up a user account(y/n)?|n\r|1000
+ss1 login:|root\r|1000
+ss1#|sync; sync; halt\r|1000

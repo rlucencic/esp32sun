@@ -1,0 +1,13 @@
+# from the checkpoint (labeled, the miniroot in sd0b): the miniroot from the
+# disk, suninstall
+ARP/RARP send failed|\B|500
+(new command mode)|n|1000
+|\r|6000
+ok |boot /sbus@1,f8000000/esp@0,800000/sd@3,0:b -sw\r|500
+\# |suninstall\r|2000
+Your choice (or Q to quit)|1\r
+Selection =>|4\r
+Enter the terminal type|vt100\r|1000
+preserve the existing data partitions?|n\r|1000
+Select <none of the above> if none|   x|1500
+Start the installation?|y\r|1000

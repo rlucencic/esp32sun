@@ -56,7 +56,7 @@ Console commands (`main/main.c`): `T <text>` types into ttya (`\n` Return),
 | `main/main.c` | The SPARCstation as an `emu_machine_t`: memory (four 4 MB sets in PSRAM, the machine in internal RAM), the PROM from its partition, the NVRAM in NVS, ttya to the log and the console, status |
 | `main/settings.c` | NVS `sun`: the model, the memory |
 | `components/sparc/` | The CPU: the SPARC integer unit (V7, V8's instructions an option), a disassembler; `test/`: assembled programs, a round trip through LLVM's assembler, a comparison with Unicorn (`make -C components/sparc/test test PYTHON=<python with unicorn>`) |
-| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches), `sun4c_mmu.h`, `z8530.c` (the SCCs), `mk48t02.c` (NVRAM, clock, ID PROM), `sun4c.c` (models, known PROMs); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host`: the real PROM on the PC with traces, ttya on stdout) |
+| `components/sun4c/` | The workstation: `machine.c` (memory, boot state, control space, physical space, counters, interrupts, resets, the translation caches), `sun4c_mmu.h`, `z8530.c` (the SCCs), `mk48t02.c` (NVRAM, clock, ID PROM), `i82072.c` (the floppy controller), `sun4c.c` (models, known PROMs); `test/` (test PROMs of our own and the chips' tests: `make -C components/sun4c/test test`), `host/` (`sun_host <PROM> [ms]`: the real PROM on the PC, ttya on stdout; `SUN_TRACE=<n>`, `SUN_STOP=<pc>`, `SUN_RING=<n>`, `SUN_TYPE='<ms>:<text>;...'`, `SUN_IO=<lo>-<hi>` logs type 1 accesses: what the PROM asks of a device) |
 | `roms/` | The boot PROM (Sun's, not distributed) |
 | `docs/` | The plan, the hardware reference |
 

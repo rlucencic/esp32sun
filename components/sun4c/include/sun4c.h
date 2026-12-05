@@ -15,8 +15,9 @@
  * physical address, the counters, the interrupt register, the memory
  * error register, the two Z8530 SCCs (z8530.h: the serial ports ttya
  * and ttyb, the keyboard and mouse lines), the NVRAM and clock (mk48t02.h)
- * and the auxiliary register (the LED; the floppy drive's lines as a
- * drive without a diskette: the 82072 isn't here yet). Every other device is absent:
+ * the auxiliary register (the LED, the floppy drive's select and terminal
+ * count), the 82072 floppy controller (i82072.h; the drive without a
+ * diskette so far). Every other device is absent:
  * an access times out (as on a machine without it), once logged.
  *
  * Time: the CPU's clocks (sparc_t.clk) since power-on.
@@ -28,6 +29,7 @@
 #include "sun4c_mmu.h"
 #include "z8530.h"
 #include "mk48t02.h"
+#include "i82072.h"
 
 typedef enum {
     SUN4C_SS1,                      /* SPARCstation 1, Sun 4/60 */
@@ -148,6 +150,9 @@ typedef struct sun4c {
     z8530_t scc[2];                 /* 0: the keyboard and mouse's (0xF0000000), 1: the serial ports' */
     mk48t02_t nvram;                /* the NVRAM and clock, the ID PROM in it (0xF2000000) */
     uint8_t aux;                    /* the auxiliary register's outputs (3 select, 2 TC, 1 eject, 0 LED) */
+    i82072_t fdc;                   /* the floppy controller (0xF7200000) */
+    /* Type 1 accesses (as 0xFxxxxxxx) logged between these: 0 none */
+    uint32_t io_trace_lo, io_trace_hi;
     uint32_t cache_tag[4096];
     uint8_t cache_data[65536];
     uint64_t resets;

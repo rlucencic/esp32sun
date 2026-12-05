@@ -7,10 +7,16 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. The 82072 floppy controller (phase 4's rest, below): the PROM's probe
-   path, then its banner and auto-boot as on a real SS1.
+1. SBus slot 0's on-board devices as the PROM probes them ("Probing
+   /sbus@1,f8000000 at 0,0  dma  esp": the DMA engine at 0xF8400000 times
+   out): the DMA engine (LSI 64854's registers), the ESP 53C90 and the
+   LANCE answering as the hardware does, so the PROM gets to its banner;
+   then SCSI disks and SunOS (phase 5).
 2. Speed on the Tab5 (below): the interpreter's own cost first, then the
    question of a translating core as esp32ami's 68EC020 got.
+3. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
+   diskette: index pulses, sectors through the FIFO in non-DMA mode, the
+   terminal count): SunOS 4.0.3C's floppies.
 
 ## The Tab5 (2026-12-04)
 
@@ -107,6 +113,20 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    `upd765` with the 82072's registers, programmed I/O, TC through the
    auxiliary register, level 11), then the banner and the PROM's own
    probes as on a real SS1; parity if the PROM tests it.
+   Done 2026-12-05: the 82072 (`i82072.c`, from Intel's data sheet: the
+   registers, the command phases, SPECIFY, SENSE DRIVE STATUS, SENSE
+   INTERRUPT, RECALIBRATE, SEEK, RELATIVE SEEK, CONFIGURE, DUMPREG, MOTOR
+   ON/OFF, the step timing, the software reset; the drive without a
+   diskette: a surface command waits for index pulses that don't come).
+   Its own file rather than esp32emu's `upd765`: that one is a single
+   global instance without timing, built around the CPC's DSK images, and
+   has none of the 82072's commands or its DSR. `chips_test`: 55 checks
+   (16 the 82072's; a planted step rate error and a wrong DUMPREG default
+   caught). The host runner's `SUN_IO=lo-hi` logs type 1 accesses. The
+   PROM now passes its floppy probe (docs/hardware.md has its sequence)
+   and goes on to the SBus, where the DMA engine is the next absent device:
+   "Probing /sbus@1,f8000000 at 0,0  dma  esp  Data Access Exception", on
+   the PC and on the Tab5 (2026-12-05).
 
 5. **Storage and SunOS**: DMA, the 53C90, SCSI disks and a CD-ROM, `boot`,
    SunOS 4.1.4's installation from its CD image (4.0.3C's floppies need the

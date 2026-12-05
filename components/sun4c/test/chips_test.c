@@ -3,12 +3,16 @@
  * transmit buffer and its interrupt, RR3, RR2's modified vector, the
  * receiver's FIFO at the line's rate, the first-character mode, the
  * pointer) and the MK48T02 (the clock read, frozen, set; the RAM; the ID
- * PROM's checksum).
+ * PROM's checksum) and the 82072 (the main status register through a
+ * command's phases, DUMPREG's defaults, CONFIGURE, SPECIFY's step rate in a
+ * RECALIBRATE, SENSE INTERRUPT's invalid answer and the seek's end, a
+ * missing drive's 256 pulses, SEEK, the software reset).
  *
  *   build/chips_test
  */
 #include <stdio.h>
 #include <string.h>
+#include "i82072.h"
 #include "mk48t02.h"
 #include "z8530.h"
 
@@ -222,10 +226,112 @@ static void nvram_tests(void)
           ram[0x7E4] == 0xAB && ram[0x7E6] == 0xEF, "the ID PROM: format 1, type 0x51, Ethernet, serial, checksum");
 }
 
+/* ---- 82072 ---- */
+
+static bool s_fdc_irq;
+static bool s_drive_on_1 = true;
+
+static void fdc_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_fdc_irq = on;
+}
+
+static bool fdc_present(void *ctx, int unit)
+{
+    (void)ctx;
+    return unit == 1 && s_drive_on_1;
+}
+
+static uint64_t s_t;
+
+static void fdc_cmd(i82072_t *c, const uint8_t *bytes, int n)
+{
+    for (int i = 0; i < n; i++) {
+        i82072_write(c, 1, bytes[i], s_t);
+    }
+}
+
+static int fdc_result(i82072_t *c, uint8_t *out, int max)
+{
+    int n = 0;
+    while ((i82072_read(c, 0, s_t) & 0xC0) == 0xC0 && n < max) {
+        out[n++] = i82072_read(c, 1, s_t);
+    }
+    return n;
+}
+
+static void fdc_run(i82072_t *c, uint64_t t)
+{
+    for (;;) {
+        uint64_t e = i82072_next_event(c);
+        if (e > t) {
+            break;
+        }
+        s_t = e;
+        i82072_sync(c, e);
+    }
+    s_t = t;
+}
+
+static void fdc_tests(void)
+{
+    i82072_t c;
+    const uint32_t hz = 20000000;
+    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_present = fdc_present };
+    s_t = 0;
+    i82072_init(&c, &cfg);
+    uint8_t r[16];
+    check(i82072_read(&c, 0, s_t) == 0x80, "MSR after reset: RQM, idle");
+    fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
+    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[9] == 0x10, "DUMPREG: 10 bytes, MOFF 6/MON 5, polling off");
+    fdc_cmd(&c, (const uint8_t[]){ 0x13, 0x64, 0x5E, 0x00 }, 4);
+    check(i82072_read(&c, 0, s_t) == 0x80, "CONFIGURE: no result phase");
+    fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
+    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x64 && r[9] == 0x5E, "DUMPREG reads CONFIGURE's values back");
+    fdc_cmd(&c, (const uint8_t[]){ 0x08 }, 1);
+    check(fdc_result(&c, r, 16) == 1 && r[0] == 0x80, "SENSE INTERRUPT with none pending: invalid (80)");
+    fdc_cmd(&c, (const uint8_t[]){ 0x1F }, 1);
+    check(fdc_result(&c, r, 16) == 1 && r[0] == 0x80, "an invalid command: ST0 80");
+    /* SPECIFY: SRT C (4 ms at 500 kbit/s), non-DMA; DSR 0: 500 kbit/s */
+    i82072_write(&c, 0, 0x00, s_t);
+    fdc_cmd(&c, (const uint8_t[]){ 0x03, 0xC2, 0x33 }, 3);
+    /* SEEK unit 1 to 10, then RECALIBRATE: 10 steps of 4 ms */
+    fdc_cmd(&c, (const uint8_t[]){ 0x0F, 0x01, 10 }, 3);
+    check(i82072_read(&c, 0, s_t) == 0x82, "MSR during a seek: RQM, D1B");
+    fdc_run(&c, s_t + 11 * 4 * 20000);
+    check(s_fdc_irq, "the seek's end raises INT");
+    fdc_cmd(&c, (const uint8_t[]){ 0x08 }, 1);
+    check(fdc_result(&c, r, 16) == 2 && r[0] == 0x21 && r[1] == 10 && !s_fdc_irq, "SENSE INTERRUPT: SE, unit 1, PCN 10");
+    uint64_t t0 = s_t;
+    fdc_cmd(&c, (const uint8_t[]){ 0x07, 0x01 }, 2);
+    fdc_run(&c, t0 + 9 * 4 * 20000);
+    check(!s_fdc_irq, "RECALIBRATE from 10: not done after 9 steps");
+    fdc_run(&c, t0 + 12 * 4 * 20000);
+    fdc_cmd(&c, (const uint8_t[]){ 0x08 }, 1);
+    check(fdc_result(&c, r, 16) == 2 && r[0] == 0x21 && r[1] == 0, "RECALIBRATE: done by step 11, PCN 0");
+    fdc_cmd(&c, (const uint8_t[]){ 0x04, 0x01 }, 2);
+    check(fdc_result(&c, r, 16) == 1 && r[0] == 0x71, "SENSE DRIVE STATUS: WP, ready, track 0, unit 1");
+    /* no drive on unit 0: 256 pulses, then SE and EC */
+    fdc_cmd(&c, (const uint8_t[]){ 0x07, 0x00 }, 2);
+    fdc_run(&c, s_t + 255ull * 4 * 20000);
+    check(!s_fdc_irq, "RECALIBRATE without a drive: still stepping after 255");
+    fdc_run(&c, s_t + 3ull * 4 * 20000);
+    fdc_cmd(&c, (const uint8_t[]){ 0x08 }, 1);
+    check(fdc_result(&c, r, 16) == 2 && r[0] == 0x70, "... then abnormal, SE, EC, unit 0");
+    /* the software reset: MSR 0 while held */
+    i82072_write(&c, 0, 0x80, s_t);
+    check(i82072_read(&c, 0, s_t) == 0x00, "DSR bit 7 holds the chip in reset");
+    i82072_write(&c, 0, 0x00, s_t);
+    fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
+    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[4] == 0xC2, "after it: CONFIGURE's defaults, SPECIFY kept");
+}
+
 int main(void)
 {
     scc_tests();
     nvram_tests();
+    fdc_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

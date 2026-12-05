@@ -136,7 +136,8 @@ static void plan_events(sun4c_t *m)
         uint64_t s = z8530_next_event(&m->scc[i]);
         t = s < t ? s : t;
     }
-    m->next_event = t;
+    uint64_t f = i82072_next_event(&m->fdc);
+    m->next_event = f < t ? f : t;
 }
 
 /* The counters' and the SCCs' events due by now */
@@ -146,6 +147,9 @@ static void events(sun4c_t *m)
         if (z8530_next_event(&m->scc[i]) <= m->cpu.clk) {
             z8530_sync(&m->scc[i], m->cpu.clk);
         }
+    }
+    if (i82072_next_event(&m->fdc) <= m->cpu.clk) {
+        i82072_sync(&m->fdc, m->cpu.clk);
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
@@ -261,6 +265,33 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
     return ok;
 }
 
+/* ---- The floppy controller (PM 4.2.1.8): the 82072 at 0xF7200000 (A0 =
+ * PA0), level 11. The drive answers when the controller selects unit 1 (or
+ * 3, the PM says) and the auxiliary register's bit 3 selects it ---- */
+
+static void fdc_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 11, 1, on);
+}
+
+static bool fdc_drive(void *ctx, int unit)
+{
+    const sun4c_t *m = ctx;
+    return (unit & 1) && (m->aux & 0x08);
+}
+
+/* ---- I/O tracing (sun4c_t.io_trace_lo/hi) ---- */
+
+static void io_trace(sun4c_t *m, bool write, uint32_t addr, int size, uint32_t v)
+{
+    if (m->io_trace_hi && addr >= m->io_trace_lo && addr <= m->io_trace_hi && m->cfg.log) {
+        char text[96];
+        snprintf(text, sizeof(text), "io %c %08X/%d %0*X (PC %08X)", write ? 'W' : 'R', (unsigned)addr, size,
+                 size * 2, (unsigned)v, (unsigned)m->cpu.pc);
+        m->cfg.log(m->cfg.ctx, text);
+    }
+}
+
 /* ---- The auxiliary register (PM 4.2.1.10, at 0xF7400003): 7-6 read 1, 5
  * density (1: the Sony drives give none), 4 diskette changed (1 while the
  * drive is selected and holds no diskette: none here), 3-0 the outputs;
@@ -318,7 +349,18 @@ static inline uint32_t prom_word(const sun4c_t *m, uint32_t va, int size)
  * (PA27 1, PA26:25 the slot). The EPROM takes its address from the virtual
  * address's bits 16:0 (S4: the MMU's PA23:12 ignored)
  */
+static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t *v);
+
 static unsigned io_read(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t *v)
+{
+    unsigned e = io_read_(m, pa, va, size, v);
+    if (!e) {
+        io_trace(m, false, pa | 0xF0000000u, size, *v);
+    }
+    return e;
+}
+
+static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t *v)
 {
     if (pa & 0x08000000u) {
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
@@ -357,6 +399,11 @@ static unsigned io_read(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t
             *v = byte_lanes(aux_read(m), size);
             return 0;
         }
+        if (((pa >> 20) & 15) == 2 && !(pa & 0x1000)) {
+            *v = byte_lanes(i82072_read(&m->fdc, pa & 1, m->cpu.clk), size);
+            soon(m);
+            return 0;
+        }
         return absent(m, DEV_PRIVATE, pa | 0xF0000000u);
     default:
         return absent(m, (pa >> 24) & 7, pa | 0xF0000000u);
@@ -365,6 +412,7 @@ static unsigned io_read(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t
 
 static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
 {
+    io_trace(m, true, pa | 0xF0000000u, size, v);
     if (pa & 0x08000000u) {
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
     }
@@ -398,7 +446,15 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
         return 0;                                       /* (an EPROM: writes go nowhere) */
     case 7:
         if (((pa >> 20) & 15) == 4) {
+            if ((v & 0x04) && !(m->aux & 0x04)) {
+                i82072_tc(&m->fdc, m->cpu.clk);         /* the terminal count pulse */
+            }
             m->aux = (uint8_t)(v & 0x0F);
+            return 0;
+        }
+        if (((pa >> 20) & 15) == 2 && !(pa & 0x1000)) {
+            i82072_write(&m->fdc, pa & 1, (uint8_t)v, m->cpu.clk);
+            soon(m);
             return 0;
         }
         return absent(m, DEV_PRIVATE, pa | 0xF0000000u);
@@ -730,6 +786,8 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     scc.irq = scc1_irq;
     z8530_init(&m->scc[1], &scc);
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
+    i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_present = fdc_drive };
+    i82072_init(&m->fdc, &fdc);
     sun4c_reset(m, SUN4C_RESET_POWER);
 }
 
@@ -763,6 +821,7 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     m->reset_pending = false;
     z8530_reset(&m->scc[0], m->cpu.clk);
     z8530_reset(&m->scc[1], m->cpu.clk);
+    i82072_reset(&m->fdc, m->cpu.clk);
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
         m->counter[i] = (sun4c_counter_t){ .base_clk = m->cpu.clk, .base_val = 1 };
         counter_plan(m, &m->counter[i]);

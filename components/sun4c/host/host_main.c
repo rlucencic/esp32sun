@@ -10,6 +10,7 @@
  *   SUN_RING=<n>       the last n instructions at the end (default 32)
  *   SUN_STOP=<pc>      stop when the CPU gets there (the ring and the state)
  *   SUN_STOP_ERROR     stop at the CPU's error mode instead of the watchdog reset
+ *   SUN_IO=<lo>-<hi>   type 1 accesses between those addresses logged (hex, as 0xFxxxxxxx)
  *   SUN_TYPE=<ms>:<text>[;...]   typed into ttya at those times (\r Return, \n too)
  *
  * ttya's output goes to stdout as it's sent (the traces too).
@@ -190,6 +191,11 @@ int main(int argc, char **argv)
     }
     sun4c_init(&s_m, &cfg);
     s_m.cpu.hook = hook;
+    if ((e = getenv("SUN_IO"))) {
+        char *dash;
+        s_m.io_trace_lo = (uint32_t)strtoul(e, &dash, 16);
+        s_m.io_trace_hi = *dash == '-' ? (uint32_t)strtoul(dash + 1, NULL, 16) : s_m.io_trace_lo;
+    }
     const sun4c_prom_t *known = sun4c_prom_identify(s_prom, n);
     fprintf(stderr, "boot PROM %s, %u MB\n", known ? known->version : "not known", mb);
 

@@ -19,6 +19,7 @@ Sources:
 - **[HBK]** Sun System Handbook 3.4, `https://dogemicrosystems.ca/pub/Sun/System_Handbook/Sun_syshbk_V3.4/Systems/Sun4c/<page>.html`
 - **[NB]** NetBSD, `https://github.com/NetBSD/src/blob/trunk/<path>`
 - **[SBUS]** https://www.bitsavers.org/pdf/sun/sparc/800-5922-10_SBus_Specification_B.0_Dec90.pdf
+- **[I82072]** Intel Microprocessor and Peripheral Handbook vol. II (1987), the 82072 data sheet pp. 3-31 to 3-65 (the PDF's pages 490-532): http://bitsavers.trailing-edge.com/components/intel/_dataBooks/1987_Intel_Microprocessor_and_Peripheral_Handbook_Volume_2.pdf (a copy and its text in `~/Development/sun-dl/2026-12-05/intel/`)
 
 ## CPU
 
@@ -142,6 +143,33 @@ audio, 12 the SCCs, 11 floppy, 10 counter 0, 9 SBus 7, 8 SBus 6, 7 video
 and SBus 5, 6 software, 5 Ethernet and SBus 4, 4 software, 3 SCSI/DMA and
 SBus 3, 2 SBus 2, 1 software and SBus 1.
 
+## The floppy controller: Intel 82072 [I82072; PM 4.2.1.8]
+
+- Registers: A0 0 the main status register (read: 7 RQM, 6 DIO, 5 NDM, 4
+  CB, 3-0 a seek under way on units 3-0) and the data rate select register
+  (write: 7 software reset, 6 power down, 5 PLL, 4-2 precompensation, 1-0
+  the rate: 00 500, 01 300, 10 250 kbit/s, 11 1 Mbit/s; 250 after a
+  hardware reset); A0 1 the 16-byte FIFO. On the SS1 at 0xF7200000/1,
+  bytes, level 11; programmed I/O (SPECIFY's ND), the terminal count from
+  the auxiliary register's bit 2, the drive selected by its bit 3 and
+  addressed as unit 1 (or 3) in commands [PM].
+- Commands (table 5B): the 8272A's without the SCANs, and CONFIGURE (0x13,
+  then HSDA/MOFF(6:4)/MON(3:0), 0/EIS/EFIFO/POLL/FIFOTHR(3:0), PRETRK; no
+  result), DUMPREG (0x0E: PCN 0-3, SRT/HUT, HLT/ND, SC/EOT, the CONFIGURE
+  bytes: 10 results), MOTOR ON/OFF (0x0B, on in bit 7, the unit in 6:5),
+  RELATIVE SEEK (0x8F, the direction in bit 6). Defaults after a reset:
+  MOFF 110 and MON 0101 (5.2 s and 1.0 s at 300 rpm, counted in index
+  pulses), polling off (POLL 1), the FIFO on with a threshold of 1;
+  SPECIFY's values survive a reset. RECALIBRATE gives up after 256 pulses
+  (SE and EC). Step rate (table 11): (16 - SRT) ms at 500 kbit/s, twice at
+  250, 5/3 at 300, half at 1 Mbit/s.
+- The PROM 2.9's sequence (traced 2026-12-05): the DSR's reset (0x80, then
+  0x00: 500 kbit/s), SENSE INTERRUPT STATUS until it stops answering
+  "invalid" (257 tries with ours, which has no interrupt after a reset),
+  SPECIFY 03 C2 33 (SRT 4 ms, HUT, HLT, non-DMA), CONFIGURE 13 64 5E 00
+  (MOFF 6, MON 4, implied seeks, polling off, threshold 15), then on to
+  the SBus.
+
 ## Firmware
 
 - Boot PROM (128K x 8 EPROM, U0837) [HBK PROM_BootPROM_Sun4c]: SS1
@@ -173,6 +201,12 @@ with its PROM 2.9 and the cgthree/bwtwo FCode ROMs, NetBSD documented.
 QEMU: sun4c removed in 2013, sun4m only.
 
 ## Open questions
+
+The 82072's board wiring: its RDY input (taken as the drive's presence),
+write protect without a diskette (taken as protected), whether a reset
+gives an interrupt the PROM's SENSE INTERRUPT loop drains (it tries 257
+times otherwise), and whether MON's index-pulse delay holds back seeks
+(taken as not: only the surface commands).
 
 The IFLUSH pin's wiring; the SS1+'s SCSI chip; the ID PROM's date
 encoding; the MMU's contents at power-up; OpenBoot 1.x's console fallback;

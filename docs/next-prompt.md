@@ -35,9 +35,11 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
   - the MK48T02 NVRAM and clock (a new NVRAM gets an ID PROM);
   - the auxiliary register;
   - translation caches.
-- **The PROM:** prints on ttya, sets its NVRAM defaults, then probes the
-  floppy controller at 0xF7200000, which isn't emulated. That gives "Data
-  Access Exception" and the restricted monitor `>`. Typing `n` gives `ok`.
+- **The PROM:** prints on ttya, sets its NVRAM defaults, passes its
+  floppy probe (the 82072, `i82072.c`, since 2026-12-05), then prints
+  "Probing /sbus@1,f8000000 at 0,0  dma  esp" and stops at the on-board
+  DMA engine (0xF8400000), which isn't emulated: "Data Access Exception"
+  and the restricted monitor `>`. Typing `n` gives `ok`.
 - **Speed:** about 8-9% of a real SS1 on the Tab5. On the PC about 20% of
   a core.
 
@@ -68,23 +70,19 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 
 ## The next tasks, in order
 
-1. **The Intel 82072 floppy controller** (phase 4's rest).
-   - Registers at type-1 0xF7200000: main status (read) / data rate
-     select (write), and 0xF7200001, the FIFO.
-   - Programmed I/O (no DMA). TC comes through the auxiliary register's
-     bit 2. Interrupt level 11.
-   - Find the 82072 data sheet (bitsavers or elsewhere) and add it to
-     `docs/hardware.md` with its source.
-   - Reuse esp32emu's `components/upd765` if the 82072 fits it: it has a
-     non-DMA terminal count (`upd765_tc()`) and options for other
-     machines. Read `../esp32emu/CLAUDE.md` on upd765 first. Then
-     esp32sun's `components/sun4c/CMakeLists.txt` needs `REQUIRES upd765`,
-     and sdlsun's CMake `sdlemu_add_cores(sdlsun upd765)`.
-   - Any change inside esp32emu means building all its projects (its
-     CLAUDE.md says how).
-   - Goal: the PROM's probe passes, then its banner and auto-boot attempt
-     appear on ttya as on a real SS1, with no floppy inserted.
-   - Add tests: chip tests in `test/`, and the PROM run.
+1. **SBus slot 0: the DMA engine, the ESP 53C90 and the LANCE** as the
+   PROM probes them (`SUN_IO=F8000000-F8FFFFFF` shows what it asks).
+   - Addresses: slot 0 at type-1 0xF8000000; DMA registers at +0x400000
+     (CSR, address, count, diagnostic: `docs/hardware.md`, NetBSD's
+     `lsi64854reg.h` in `~/Development/sun-dl/2026-12-04/docs/nbsd/`), the
+     ESP at +0x800000 (byte registers every 4), the LANCE at +0xC00000.
+     SCSI/DMA on level 3, Ethernet on level 5.
+   - Find the NCR 53C90 and AMD Am7990 data sheets (bitsavers) and add
+     them to `docs/hardware.md` with their sources.
+   - Goal: the probe passes and the PROM reaches its banner on ttya. Then
+     SCSI disks (raw images) through the ESP and DMA, and `boot`.
+   - The floppy controller's disk side (images, index pulses, sector
+     transfers) is still to do; the PROM with no diskette doesn't need it.
 2. **Speed on the Tab5.** Profile with
    `../esp32emu/tools/emu_console.py PORT profile build-tab5/esp32sun.elf`.
    - The CPU is about 60% of core 1 (`sparc_step`, `bus_fetch`), the

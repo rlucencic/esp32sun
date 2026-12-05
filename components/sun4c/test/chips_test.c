@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "am7990.h"
+#include "am79c30.h"
+#include "diskcache.h"
 #include "i82072.h"
 #include "mk48t02.h"
 #include "ncr53c90.h"
@@ -206,8 +208,8 @@ static void nvram_tests(void)
     mk48t02_t c;
     mk48t02_init(&c, ram, now_cb, NULL);
     s_time = 1796342400 + 13 * 3600 + 45 * 60 + 30;
-    check(mk48t02_read(&c, 0x7FF) == 0x26 && mk48t02_read(&c, 0x7FE) == 0x12 && mk48t02_read(&c, 0x7FD) == 0x04,
-          "date 26-12-04 in BCD");
+    check(mk48t02_read(&c, 0x7FF) == 0x58 && mk48t02_read(&c, 0x7FE) == 0x12 && mk48t02_read(&c, 0x7FD) == 0x04,
+          "date 2026-12-04 in BCD, the year from 1968 (58)");
     check(mk48t02_read(&c, 0x7FB) == 0x13 && mk48t02_read(&c, 0x7FA) == 0x45 && mk48t02_read(&c, 0x7F9) == 0x30,
           "time 13:45:30 in BCD");
     check(mk48t02_read(&c, 0x7FC) == 6, "Friday: day 6 (Sunday 1)");
@@ -218,13 +220,13 @@ static void nvram_tests(void)
     check(mk48t02_read(&c, 0x7F9) == 0x35, "running again");
     /* setting: 1999-12-31 23:59:58 */
     mk48t02_write(&c, 0x7F8, 0x80);
-    const uint8_t set[7] = { 0x58, 0x59, 0x23, 0x06, 0x31, 0x12, 0x99 };
+    const uint8_t set[7] = { 0x58, 0x59, 0x23, 0x06, 0x31, 0x12, 0x31 };   /* (1999: 31 from 1968) */
     for (int i = 0; i < 7; i++) {
         mk48t02_write(&c, 0x7F9 + (uint32_t)i, set[i]);
     }
     mk48t02_write(&c, 0x7F8, 0x00);
     s_time += 3;
-    check(mk48t02_read(&c, 0x7FF) == 0x00 && mk48t02_read(&c, 0x7FE) == 0x01 && mk48t02_read(&c, 0x7FD) == 0x01 &&
+    check(mk48t02_read(&c, 0x7FF) == 0x32 && mk48t02_read(&c, 0x7FE) == 0x01 && mk48t02_read(&c, 0x7FD) == 0x01 &&
           mk48t02_read(&c, 0x7F9) == 0x01, "set to 1999-12-31 23:59:58, 3 s later 2000-01-01 00:00:01");
     mk48t02_write(&c, 0x100, 0xA5);
     check(mk48t02_read(&c, 0x100) == 0xA5 && c.dirty, "RAM kept, marked for saving");
@@ -296,11 +298,11 @@ static void fdc_tests(void)
     uint8_t r[16];
     check(i82072_read(&c, 0, s_t) == 0x80, "MSR after reset: RQM, idle");
     fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
-    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[9] == 0x10, "DUMPREG: 10 bytes, MOFF 6/MON 5, polling off");
+    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[8] == 0x10 && r[9] == 0, "DUMPREG: 10 bytes, MOFF 6/MON 5, polling off, then PRETRK");
     fdc_cmd(&c, (const uint8_t[]){ 0x13, 0x64, 0x5E, 0x00 }, 4);
     check(i82072_read(&c, 0, s_t) == 0x80, "CONFIGURE: no result phase");
     fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
-    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x64 && r[9] == 0x5E, "DUMPREG reads CONFIGURE's values back");
+    check(fdc_result(&c, r, 16) == 10 && r[7] == 0x64 && r[8] == 0x5E && r[9] == 0x00, "DUMPREG reads CONFIGURE's values back in its order (the PROM 2.9 checks it)");
     fdc_cmd(&c, (const uint8_t[]){ 0x08 }, 1);
     check(fdc_result(&c, r, 16) == 1 && r[0] == 0x80, "SENSE INTERRUPT with none pending: invalid (80)");
     fdc_cmd(&c, (const uint8_t[]){ 0x1F }, 1);
@@ -337,6 +339,215 @@ static void fdc_tests(void)
     i82072_write(&c, 0, 0x00, s_t);
     fdc_cmd(&c, (const uint8_t[]){ 0x0E }, 1);
     check(fdc_result(&c, r, 16) == 10 && r[7] == 0x65 && r[4] == 0xC2, "after it: CONFIGURE's defaults, SPECIFY kept");
+}
+
+/* ---- 82072 with a diskette: the data commands through the FIFO ---- */
+
+static uint8_t s_floppy[1474560];
+
+static bool floppy_read(void *ctx, uint32_t off, uint8_t *buf, uint32_t n)
+{
+    (void)ctx;
+    memcpy(buf, s_floppy + off, n);
+    return true;
+}
+
+static bool floppy_write(void *ctx, uint32_t off, const uint8_t *buf, uint32_t n)
+{
+    (void)ctx;
+    memcpy(s_floppy + off, buf, n);
+    return true;
+}
+
+static uint32_t floppy_at(int c, int h, int r)
+{
+    return (((uint32_t)c * 2 + (uint32_t)h) * 18 + (uint32_t)(r - 1)) * 512;
+}
+
+/* The host's side as the SS1's level 11 handler: bytes while RQM and NDM,
+ * TC after `want` of them; the result's bytes then (out, their number)
+ */
+static int fdc_read_bytes(i82072_t *c, uint8_t *buf, int want, bool tc, uint8_t *res, uint64_t limit)
+{
+    int got = 0;
+    uint64_t end = s_t + limit;
+    while (s_t < end) {
+        uint8_t m = i82072_read(c, 0, s_t);
+        if ((m & 0xE0) == 0xE0 && got < want) {         /* RQM, DIO, NDM: a byte for the host */
+            buf[got++] = i82072_read(c, 1, s_t);
+            if (got == want && tc) {
+                i82072_tc(c, s_t);
+            }
+            continue;
+        }
+        if ((m & 0xF0) == 0xD0) {                       /* RQM, DIO, CB, no NDM: the result */
+            return fdc_result(c, res, 16) + (got << 8);
+        }
+        uint64_t e = i82072_next_event(c);
+        fdc_run(c, e < end ? e : end);
+    }
+    return got << 8;
+}
+
+static int fdc_write_bytes(i82072_t *c, const uint8_t *buf, int n, uint8_t *res, uint64_t limit)
+{
+    int put = 0;
+    uint64_t end = s_t + limit;
+    while (s_t < end) {
+        uint8_t m = i82072_read(c, 0, s_t);
+        if ((m & 0xE0) == 0xA0 && put < n) {            /* RQM, NDM, not DIO: a byte wanted */
+            i82072_write(c, 1, buf[put++], s_t);
+            if (put == n) {
+                i82072_tc(c, s_t);
+            }
+            continue;
+        }
+        if ((m & 0xF0) == 0xD0) {
+            return fdc_result(c, res, 16);
+        }
+        uint64_t e = i82072_next_event(c);
+        fdc_run(c, e < end ? e : end);
+    }
+    return 0;
+}
+
+static void fdc_disk_tests(void)
+{
+    i82072_t c;
+    const uint32_t hz = 20000000;
+    i82072_config_t cfg = { .time_hz = hz, .irq = fdc_irq, .drive_present = fdc_present };
+    i82072_diskette_t d;
+    check(i82072_diskette_geometry(1474560, &d) && d.sectors == 18 && d.kbps == 500 &&
+          i82072_diskette_geometry(737280, &d) && d.sectors == 9 && d.kbps == 250 &&
+          !i82072_diskette_geometry(1000000, &d), "diskette geometries: 1.44 MB, 720 KB, others not");
+    i82072_diskette_geometry(1474560, &d);
+    d.read = floppy_read;
+    d.write = floppy_write;
+    for (uint32_t i = 0; i < sizeof(s_floppy); i++) {
+        s_floppy[i] = (uint8_t)(i * 13 + (i >> 9) * 7);
+    }
+    s_t = 0;
+    s_drive_on_1 = true;
+    i82072_init(&c, &cfg);
+    uint8_t r[16], buf[1100];
+    check(i82072_disk_changed(&c, 1), "no diskette: the disk change line set");
+    i82072_insert(&c, 1, &d, s_t);
+    i82072_write(&c, 0, 0x00, s_t);                     /* 500 kbit/s */
+    fdc_cmd(&c, (const uint8_t[]){ 0x03, 0xC2, 0x33 }, 3);  /* the PROM's SPECIFY: SRT 4 ms, non-DMA */
+    fdc_cmd(&c, (const uint8_t[]){ 0x13, 0x64, 0x5E, 0x00 }, 4);    /* CONFIGURE: implied seeks, threshold 15 */
+    fdc_cmd(&c, (const uint8_t[]){ 0x04, 0x01 }, 2);
+    check(fdc_result(&c, r, 16) == 1 && r[0] == 0x31, "SENSE DRIVE STATUS with a writable diskette: ready, track 0, no WP");
+    check(i82072_disk_changed(&c, 1), "a diskette put in: the line still set");
+
+    /* READ DATA C2 H1 R17 to EOT 18, MT clear, from track 0: the implied seek */
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x05, 2, 1, 17, 2, 18, 0x1B, 0xFF }, 9);
+    check((i82072_read(&c, 0, s_t) & 0x12) == 0x12, "the implied seek: CB, drive 1 busy");
+    int n = fdc_read_bytes(&c, buf, 1024, true, r, hz);
+    check((n >> 8) == 1024 && (n & 0xFF) == 7, "1024 bytes to the host, then 7 result bytes");
+    check(!memcmp(buf, s_floppy + floppy_at(2, 1, 17), 1024), "sectors 17 and 18 of cylinder 2, side 1");
+    check(r[0] == 0x05 && r[1] == 0 && r[2] == 0 && r[3] == 3 && r[4] == 1 && r[5] == 1 && r[6] == 2,
+          "TC after EOT: normal, the ID C+1, H, R 1 (MT clear)");
+    check(!i82072_disk_changed(&c, 1), "the seek's steps cleared the disk change line");
+
+    /* READ DATA with MT across to side 1; TC after the first sector there */
+    fdc_cmd(&c, (const uint8_t[]){ 0xC6, 0x01, 2, 0, 18, 2, 18, 0x1B, 0xFF }, 9);
+    n = fdc_read_bytes(&c, buf, 1024, true, r, hz);
+    check((n >> 8) == 1024 && !memcmp(buf, s_floppy + floppy_at(2, 0, 18), 512) &&
+          !memcmp(buf + 512, s_floppy + floppy_at(2, 1, 1), 512), "multi-track: side 0's last sector, side 1's first");
+    check(r[0] == 0x04 + 1 && r[3] == 2 && r[4] == 0 && r[5] == 2, "MT, TC in side 1: the ID R+1 (H as given)");
+
+    /* the last sector without TC: end of cylinder */
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x05, 2, 1, 18, 2, 18, 0x1B, 0xFF }, 9);
+    n = fdc_read_bytes(&c, buf, 512, false, r, hz);
+    check((n & 0xFF) == 7 && (r[0] & 0xC0) == 0x40 && (r[1] & 0x80), "EOT reached without TC: abnormal, EN");
+    /* a slow host: bytes still in the FIFO as the last sector ends; EN once it's empty, unless TC came */
+    for (int tc = 0; tc < 2; tc++) {
+        fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x05, 2, 1, 18, 2, 18, 0x1B, 0xFF }, 9);
+        n = fdc_read_bytes(&c, buf, 500, false, r, hz);
+        fdc_run(&c, s_t + hz / 100);                    /* (10 ms: past the sector's end) */
+        check((i82072_read(&c, 0, s_t) & 0xE0) == 0xE0 && (n >> 8) == 500, "the sector over, 12 bytes still for the host");
+        if (tc) {
+            i82072_tc(&c, s_t);                         /* TC with bytes waiting: the result at once */
+            n = fdc_result(&c, r, 16);
+            check(n == 7 && r[0] == 0x05 && r[1] == 0, "... TC then: the result at once, normal");
+        } else {
+            n = fdc_read_bytes(&c, buf + 500, 12, false, r, hz);
+            check((n & 0xFF) == 7 && !memcmp(buf, s_floppy + floppy_at(2, 1, 18), 512) && (r[0] & 0xC0) == 0x40 &&
+                  (r[1] & 0x80), "... no TC: the bytes, then EN as the FIFO empties");
+        }
+    }
+
+    /* WRITE DATA to C2 H1 R3, TC with the last byte */
+    for (int i = 0; i < 512; i++) {
+        buf[i] = (uint8_t)(0x5A ^ i);
+    }
+    fdc_cmd(&c, (const uint8_t[]){ 0x45, 0x05, 2, 1, 3, 2, 18, 0x1B, 0xFF }, 9);
+    check(s_fdc_irq && (i82072_read(&c, 0, s_t) & 0xE0) == 0xA0, "WRITE DATA: RQM, NDM and INT at once (the FIFO empty)");
+    n = fdc_write_bytes(&c, buf, 512, r, hz);
+    check(n == 7 && r[0] == 0x05 && r[1] == 0 && r[5] == 4 && !memcmp(s_floppy + floppy_at(2, 1, 3), buf, 512),
+          "512 bytes written, normal, the ID R+1");
+
+    /* READ ID: the next sector under the head */
+    fdc_cmd(&c, (const uint8_t[]){ 0x4A, 0x01 }, 2);
+    n = fdc_read_bytes(&c, buf, 0, false, r, hz);
+    check((n & 0xFF) == 7 && r[0] == 0x01 && r[3] == 2 && r[4] == 0 && r[5] >= 1 && r[5] <= 18 && r[6] == 2,
+          "READ ID: cylinder 2, side 0, a sector, 512 bytes");
+
+    /* a sector that isn't there: two index pulses, ND */
+    uint64_t t0 = s_t;
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x01, 2, 0, 19, 2, 19, 0x1B, 0xFF }, 9);
+    n = fdc_read_bytes(&c, buf, 512, true, r, hz);
+    check((n & 0xFF) == 7 && (r[0] & 0xC0) == 0x40 && (r[1] & 0x04) && s_t - t0 > hz / 5 && s_t - t0 <= 2 * hz / 5,
+          "sector 19: not found after the second index pulse (200-400 ms), ND");
+    /* the wrong cylinder in the command (no implied seek): ND and WC */
+    fdc_cmd(&c, (const uint8_t[]){ 0x13, 0x64, 0x1E, 0x00 }, 4);    /* EIS off */
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x01, 5, 0, 1, 2, 18, 0x1B, 0xFF }, 9);
+    n = fdc_read_bytes(&c, buf, 512, true, r, hz);
+    check((n & 0xFF) == 7 && (r[1] & 0x04) && (r[2] & 0x10), "C 5 with the head on 2: ND, wrong cylinder");
+    fdc_cmd(&c, (const uint8_t[]){ 0x13, 0x64, 0x5E, 0x00 }, 4);
+    /* the diskette at 250 kbit/s: no address marks */
+    i82072_write(&c, 0, 0x02, s_t);
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x01, 2, 0, 1, 2, 18, 0x1B, 0xFF }, 9);
+    n = fdc_read_bytes(&c, buf, 512, true, r, hz);
+    check((n & 0xFF) == 7 && (r[1] & 0x01) && !(r[1] & 0x04), "the wrong data rate: missing address mark");
+    i82072_write(&c, 0, 0x00, s_t);
+
+    /* the host not reading: overrun after the FIFO's 16 */
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x01, 2, 0, 1, 2, 18, 0x1B, 0xFF }, 9);
+    fdc_run(&c, s_t + hz / 2);
+    check((i82072_read(&c, 0, s_t) & 0xE0) == 0xE0 && s_fdc_irq, "bytes waiting: RQM, DIO, NDM, INT");
+    n = fdc_read_bytes(&c, buf, 512, false, r, hz);
+    check((n >> 8) == 16 && (r[0] & 0xC0) == 0x40 && (r[1] & 0x10), "overrun: the FIFO's 16 bytes, then abnormal, OR");
+
+    /* FORMAT TRACK on cylinder 2 side 0: the 18 IDs, filler E5 */
+    uint8_t ids[18 * 4];
+    for (int k = 0; k < 18; k++) {
+        ids[4 * k] = 2;
+        ids[4 * k + 1] = 0;
+        ids[4 * k + 2] = (uint8_t)(k + 1);
+        ids[4 * k + 3] = 2;
+    }
+    fdc_cmd(&c, (const uint8_t[]){ 0x4D, 0x01, 2, 18, 0x54, 0xE5 }, 6);
+    n = fdc_write_bytes(&c, ids, 18 * 4, r, hz);
+    bool filled = true;
+    for (int k = 1; k <= 18; k++) {
+        filled &= s_floppy[floppy_at(2, 0, k)] == 0xE5 && s_floppy[floppy_at(2, 0, k) + 511] == 0xE5;
+    }
+    check(n == 7 && (r[0] & 0xC0) == 0 && filled && s_floppy[floppy_at(2, 1, 1)] != 0xE5,
+          "FORMAT: normal, the track's sectors filled, the other side untouched");
+
+    /* write protect */
+    d.write_protected = true;
+    i82072_insert(&c, 1, &d, s_t);
+    fdc_cmd(&c, (const uint8_t[]){ 0x45, 0x01, 2, 0, 1, 2, 18, 0x1B, 0xFF }, 9);
+    n = fdc_result(&c, r, 16);
+    check(n == 7 && (r[0] & 0xC0) == 0x40 && (r[1] & 0x02), "write protected: NW at once");
+    /* no diskette: the command waits for index pulses that don't come */
+    i82072_insert(&c, 1, NULL, s_t);
+    fdc_cmd(&c, (const uint8_t[]){ 0x46, 0x01, 2, 0, 1, 2, 18, 0x1B, 0xFF }, 9);
+    fdc_run(&c, s_t + 2 * hz);
+    check((i82072_read(&c, 0, s_t) & 0xF0) == 0x30 && i82072_disk_changed(&c, 1),
+          "no diskette: still executing after 2 s, the change line set");
 }
 
 /* ---- S4-DMA ---- */
@@ -879,6 +1090,127 @@ static void esp_target_tests(void)
     check(t.unit_attention && t.phase == SCSI_PHASE_FREE, "Reset SCSI Bus: the target reset (UNIT ATTENTION)");
 }
 
+/* ---- Am79C30A ---- */
+
+static bool s_audio_irq;
+static int s_samples;
+static uint8_t s_last_sample;
+
+static void audio_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_audio_irq = on;
+}
+
+static void audio_out(void *ctx, uint8_t v)
+{
+    (void)ctx;
+    s_samples++;
+    s_last_sample = v;
+}
+
+static void audio_tests(void)
+{
+    am79c30_t a;
+    const am79c30_config_t cfg = { .time_hz = 20000000, .irq = audio_irq, .sample_out = audio_out };
+    am79c30_init(&a, &cfg);
+    uint64_t t = 0;
+    am79c30_write(&a, 0, 0x63, t);              /* GX: LSB, MSB */
+    am79c30_write(&a, 1, 0x12, t);
+    am79c30_write(&a, 1, 0x34, t);
+    am79c30_write(&a, 0, 0x63, t);
+    check(am79c30_read(&a, 1, t) == 0x12 && am79c30_read(&a, 1, t) == 0x34, "GX's two bytes in sequence, read back");
+    am79c30_write(&a, 0, 0x6B, t);              /* MAP 1-10: X (16), R (16), then GX */
+    uint8_t g[46];
+    for (int i = 0; i < 46; i++) {
+        g[i] = am79c30_read(&a, 1, t);
+    }
+    check(g[32] == 0x12 && g[33] == 0x34, "MAP 1-10: 46 bytes, GX at 32");
+    am79c30_write(&a, 0, 0xA7, t);
+    check(am79c30_read(&a, 1, t) == 0x40, "MFSB's reset value 40H");
+    /* the Bb channel: INIT active voice, MCR3 Bb<->Ba, MCR4's interrupt */
+    am79c30_write(&a, 0, 0x43, t);
+    am79c30_write(&a, 1, 0x43, t);
+    am79c30_write(&a, 0, 0x44, t);
+    am79c30_write(&a, 1, 0x08, t);
+    am79c30_write(&a, 0, 0x21, t);
+    am79c30_write(&a, 1, 0x05, t);              /* active voice and data, INT off */
+    am79c30_write(&a, 5, 0x5A, t);
+    am79c30_sync(&a, t + 2500 - 1);
+    check(s_samples == 0 && am79c30_next_event(&a) == 2500, "Bb frames every 125 us once connected");
+    am79c30_sync(&a, t + 2500);
+    check(s_samples == 1 && s_last_sample == 0x5A && !s_audio_irq, "a frame: BBTB's byte out; INT disabled by INIT");
+    check(am79c30_read(&a, 5, t + 2500) == 0xFF && am79c30_read(&a, 0, t + 2500) == 0x10 &&
+          am79c30_read(&a, 0, t + 2500) == 0x00, "BBRB silence; IR bit 4, cleared by its read");
+    am79c30_write(&a, 0, 0x21, t + 2500);
+    am79c30_write(&a, 1, 0x01, t + 2500);       /* INT on */
+    am79c30_sync(&a, t + 5000);
+    check(s_audio_irq && s_samples == 2, "INT enabled: the next frame interrupts");
+    am79c30_read(&a, 0, t + 5000);
+    check(!s_audio_irq, "the IR's read releases INT");
+    am79c30_write(&a, 0, 0x43, t + 5000);
+    am79c30_write(&a, 1, 0x00, t + 5000);
+    check(am79c30_next_event(&a) == UINT64_MAX, "Bb disconnected: no frames");
+}
+
+/* ---- The disk image window ---- */
+
+static uint8_t s_img[300000];
+static int s_img_reads, s_img_writes;
+static uint32_t s_img_wlen;
+
+static bool img_read(void *ctx, uint64_t off, void *buf, uint32_t n)
+{
+    (void)ctx;
+    s_img_reads++;
+    if (off + n > sizeof(s_img)) {
+        return false;
+    }
+    memcpy(buf, s_img + off, n);
+    return true;
+}
+
+static bool img_write(void *ctx, uint64_t off, const void *buf, uint32_t n)
+{
+    (void)ctx;
+    s_img_writes++;
+    s_img_wlen = n;
+    memcpy(s_img + off, buf, n);
+    return true;
+}
+
+static void diskcache_tests(void)
+{
+    static uint8_t window_buf[DISKCACHE_BYTES];
+    diskcache_t c;
+    const scsi_io_t raw = { .read = img_read, .write = img_write };
+    for (uint32_t i = 0; i < sizeof(s_img); i++) {
+        s_img[i] = (uint8_t)(i * 3);
+    }
+    diskcache_init(&c, &raw, window_buf, 200000);
+    scsi_io_t io = diskcache_io(&c);
+    uint8_t b[600];
+    bool ok = true;
+    for (int i = 0; i < 64; i++) {              /* 16 bytes at a time, as the 53C90's FIFO */
+        ok &= io.read(io.ctx, 65536 + 16 * (uint64_t)i, b, 16) && b[0] == (uint8_t)((65536 + 16 * i) * 3);
+    }
+    check(ok && s_img_reads == 1, "64 reads of 16 bytes: one read of the image's window");
+    memset(b, 0xAB, sizeof(b));
+    for (int i = 0; i < 32; i++) {
+        io.write(io.ctx, 70000 + 16 * (uint64_t)i, b, 16);
+    }
+    check(s_img_writes == 0 && s_img[70000] != 0xAB, "writes kept in the window");
+    io.read(io.ctx, 70000, b + 100, 4);
+    check(b[100] == 0xAB, "read back from the window");
+    io.read(io.ctx, 140000, b, 16);
+    check(s_img_writes == 1 && s_img_wlen == 1024 && s_img[70000] == 0xAB && s_img[70511] == 0xAB &&
+          s_img[69999] == (uint8_t)(69999 * 3), "the window moved: one write of the sectors touched");
+    io.read(io.ctx, 199990, b, 10);
+    check(!io.read(io.ctx, 199995, b, 10), "past the image's end: an error");
+    io.write(io.ctx, 199996, b, 8);
+    check(diskcache_flush(&c) && c.size == 200004 && !diskcache_dirty(&c), "a write past the end grows the image");
+}
+
 /* ---- LANCE ---- */
 
 static uint8_t s_lmem[65536];           /* the LANCE's addresses 0-FFFF; 0x800000 up: no READY */
@@ -1085,9 +1417,12 @@ int main(void)
     scc_tests();
     nvram_tests();
     fdc_tests();
+    fdc_disk_tests();
     dma_tests();
     esp_tests();
     esp_target_tests();
+    audio_tests();
+    diskcache_tests();
     lance_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;

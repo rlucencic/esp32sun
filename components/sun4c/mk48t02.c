@@ -3,9 +3,15 @@
  * control register at 0x7F8 (7 W, 6 R, 5 S, 4:0 calibration), then seconds
  * (7 ST: the oscillator stopped), minutes, hours, day (1-7; 6 FT), date,
  * month, year, in BCD.
+ *
+ * The year register counts from 1968, as Sun's software reads it (NetBSD's
+ * sparc mkclock.c: "Our TOD clock year 0 represents 1968"; SunOS 4.1.4
+ * took 2026 kept as 26 for a clock never set): 1968-2067.
  */
 #include <string.h>
 #include "mk48t02.h"
+
+#define MK48T02_YEAR0   1968
 
 static uint8_t bcd(int v)
 {
@@ -50,7 +56,7 @@ static void clock_now(const mk48t02_t *c, uint8_t regs[8])
     regs[4] = (uint8_t)(((days % 7) + 7 + 4) % 7 + 1);         /* 1970-01-01 a Thursday: Sunday 1 */
     regs[5] = bcd(d);
     regs[6] = bcd(m);
-    regs[7] = bcd(y % 100);
+    regs[7] = bcd((y - MK48T02_YEAR0) % 100);
 }
 
 void mk48t02_init(mk48t02_t *c, uint8_t *ram, int64_t (*now)(void *ctx), void *ctx)
@@ -101,8 +107,7 @@ void mk48t02_write(mk48t02_t *c, uint32_t addr, uint8_t v)
     }
     if ((before & 0x80) && !(v & 0x80)) {               /* W cleared: the clock loaded */
         const uint8_t *r = c->regs;
-        int y = unbcd(r[7]);
-        y += y < 70 ? 2000 : 1900;
+        int y = MK48T02_YEAR0 + unbcd(r[7]);
         int64_t t = days_from_civil(y, unbcd(r[6] & 0x1F), unbcd(r[5] & 0x3F)) * 86400 +
                     unbcd(r[3] & 0x3F) * 3600 + unbcd(r[2] & 0x7F) * 60 + unbcd(r[1] & 0x7F);
         c->offset = t - (c->now ? c->now(c->ctx) : 0);

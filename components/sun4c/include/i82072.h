@@ -11,14 +11,37 @@
  *
  * The drive is the machine's: present on the units it says, its track 0,
  * write protect and ready lines, a diskette or none (no diskette: no index
- * pulses, so a command that waits for them waits, as on the real one).
- * Reading and writing sectors of an image comes later (TODO.md): a disk
- * command now finds no diskette.
+ * pulses, so a command that waits for them waits, as on the real one). A
+ * diskette is a raw image (i82072_diskette_t: 1.44 MB or 720 KB, 512-byte
+ * sectors written at 500 or 250 kbit/s) turning at 300 rpm, its sectors
+ * laid out on each track in the IBM System 34 format; READ DATA, READ
+ * DELETED DATA, READ TRACK, WRITE DATA, WRITE DELETED DATA, READ ID and
+ * FORMAT TRACK move its bytes through the FIFO at the data rate, with the
+ * implied seek, multi-track, the terminal count, overrun and underrun, the
+ * missing ID (two index pulses), a data rate that doesn't match the
+ * diskette (no address marks found), write protect. In non-DMA mode (the
+ * SPARCstation 1's) INT and RQM ask for the bytes; in DMA mode DRQ goes
+ * nowhere here (no DMA controller wired), so a transfer overruns.
  *
  * No machine here: time is the machine's (`time_hz` units a second).
  */
 #include <stdbool.h>
 #include <stdint.h>
+
+/* A diskette: a raw image of cylinders x heads x sectors 512-byte sectors */
+typedef struct {
+    uint8_t cylinders, heads, sectors;
+    uint16_t kbps;                  /* the data rate it's written at: 500 (high density), 250 */
+    bool write_protected;
+    bool (*read)(void *ctx, uint32_t offset, uint8_t *buf, uint32_t bytes);
+    bool (*write)(void *ctx, uint32_t offset, const uint8_t *buf, uint32_t bytes);
+    void *ctx;
+} i82072_diskette_t;
+
+/* The geometry of an image of `bytes` (1474560: 80 x 2 x 18 at 500 kbit/s,
+ * 737280: 80 x 2 x 9 at 250); false: not a diskette image
+ */
+bool i82072_diskette_geometry(uint32_t bytes, i82072_diskette_t *d);
 
 typedef struct {
     uint32_t time_hz;
@@ -28,6 +51,25 @@ typedef struct {
     bool (*drive_present)(void *ctx, int unit);
 } i82072_config_t;
 
+/* A data command's progress */
+typedef struct {
+    uint8_t op;                     /* the command's low five bits */
+    uint8_t unit, head;             /* the drive and the head now */
+    uint8_t c, h, r, n, eot, gpl, dtl;  /* the command's parameters; r the sector now, h the ID's head */
+    uint8_t h0;                     /* H as the command gave it */
+    bool mt, sk;
+    uint8_t stage;
+    uint64_t next;                  /* the stage's next event */
+    uint64_t give_up;               /* the second index pulse while looking for an ID */
+    int pos;                        /* the byte of the sector's data field now */
+    bool tc;                        /* the terminal count came */
+    bool started;                   /* a sector's data went to or came from the host */
+    uint8_t last_r, last_h;         /* the last sector transferred */
+    uint8_t st0, st1, st2;
+    uint8_t fill, sc, formatted;    /* FORMAT: the filler, sectors to write, written so far */
+    uint8_t sector[512];
+} i82072_xfer_t;
+
 typedef struct {
     i82072_config_t cfg;
     uint64_t now;
@@ -36,6 +78,8 @@ typedef struct {
     uint8_t cmd[9], cmd_n, cmd_len;
     uint8_t res[10], res_n, res_len;
     bool irq;
+    bool int_result;                /* the result phase's interrupt (till the first status read) */
+    bool req;                       /* non-DMA: the FIFO wants service (INT, RQM) */
     bool reset_held;                /* the DSR's software reset bit set */
     /* registers */
     uint8_t dsr;
@@ -59,6 +103,15 @@ typedef struct {
     int head_cyl[4];
     /* the motor */
     bool motor;
+    /* the diskettes, each turning from index0 (an index pulse every 200 ms) */
+    i82072_diskette_t disk[4];
+    bool disk_in[4];
+    bool changed[4];                /* the drive's disk change line: since the last step with a diskette in */
+    uint64_t index0[4];
+    /* the data FIFO in the execution phase */
+    uint8_t fifo[16];
+    int fifo_n;
+    i82072_xfer_t x;
 } i82072_t;
 
 void i82072_init(i82072_t *c, const i82072_config_t *cfg);
@@ -70,3 +123,12 @@ void i82072_write(i82072_t *c, int a0, uint8_t v, uint64_t now);
 void i82072_tc(i82072_t *c, uint64_t now);
 void i82072_sync(i82072_t *c, uint64_t now);
 uint64_t i82072_next_event(const i82072_t *c);
+/* A diskette into a unit's drive (NULL: taken out); both change the disk
+ * change line
+ */
+void i82072_insert(i82072_t *c, int unit, const i82072_diskette_t *d, uint64_t now);
+/* The drive's disk change line (the SPARCstation 1's auxiliary register
+ * bit 4): set while there's no diskette and after one is put in, cleared
+ * by a step with a diskette in
+ */
+bool i82072_disk_changed(const i82072_t *c, int unit);

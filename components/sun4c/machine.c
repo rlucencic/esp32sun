@@ -145,6 +145,8 @@ static void plan_events(sun4c_t *m)
     t = f < t ? f : t;
     uint64_t e = ncr53c90_next_event(&m->esp);
     t = e < t ? e : t;
+    uint64_t a = am79c30_next_event(&m->audio);
+    t = a < t ? a : t;
     uint64_t l = am7990_next_event(&m->lance);
     m->next_event = l < t ? l : t;
 }
@@ -165,6 +167,9 @@ static void events(sun4c_t *m)
     }
     if (am7990_next_event(&m->lance) <= sparc_clk(&m->cpu)) {
         am7990_sync(&m->lance, sparc_clk(&m->cpu));
+    }
+    if (am79c30_next_event(&m->audio) <= sparc_clk(&m->cpu)) {
+        am79c30_sync(&m->audio, sparc_clk(&m->cpu));
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
@@ -295,6 +300,14 @@ static void fdc_irq(void *ctx, bool on)
     sun4c_irq(ctx, 11, 1, on);
 }
 
+/* ---- The audio chip (PM 4.2.1.9): the Am79C30A at 0xF7201000 (A2-A0 =
+ * PA2:0), level 13 ---- */
+
+static void audio_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 13, 1, on);
+}
+
 static bool fdc_drive(void *ctx, int unit)
 {
     const sun4c_t *m = ctx;
@@ -314,13 +327,21 @@ static void io_trace(sun4c_t *m, bool write, uint32_t addr, int size, uint32_t v
 }
 
 /* ---- The auxiliary register (PM 4.2.1.10, at 0xF7400003): 7-6 read 1, 5
- * density (1: the Sony drives give none), 4 diskette changed (1 while the
- * drive is selected and holds no diskette: none here), 3-0 the outputs;
- * all ones at reset ---- */
+ * density (1: the Sony drives give none), 4 diskette changed (the drive's
+ * disk change line while it's selected: no diskette, or none since a step),
+ * 3-0 the outputs (3 select, 2 TC, 1 eject, active low: NetBSD's sun4c
+ * driver pulses it so, 0 the LED); all ones at reset ---- */
 
 static uint8_t aux_read(const sun4c_t *m)
 {
-    return (uint8_t)(0xE0 | ((m->aux & 0x08) ? 0x10 : 0) | (m->aux & 0x0F));
+    bool changed = (m->aux & 0x08) && i82072_disk_changed(&m->fdc, 1);
+    return (uint8_t)(0xE0 | (changed ? 0x10 : 0) | (m->aux & 0x0F));
+}
+
+void sun4c_floppy_insert(sun4c_t *m, const i82072_diskette_t *d)
+{
+    i82072_insert(&m->fdc, 1, d, sparc_clk(&m->cpu));
+    plan_events(m);
 }
 
 /* ---- Physical space ---- */
@@ -611,6 +632,11 @@ static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_
             soon(m);
             return 0;
         }
+        if (((pa >> 20) & 15) == 2) {
+            *v = byte_lanes(am79c30_read(&m->audio, pa & 7, sparc_clk(&m->cpu)), size);
+            soon(m);
+            return 0;
+        }
         return absent(m, DEV_PRIVATE, pa | 0xF0000000u);
     default:
         return absent(m, (pa >> 24) & 7, pa | 0xF0000000u);
@@ -659,11 +685,23 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
             if ((v & 0x04) && !(m->aux & 0x04)) {
                 i82072_tc(&m->fdc, sparc_clk(&m->cpu));         /* the terminal count pulse */
             }
+            if ((m->aux & 0x02) && !(v & 0x02) && (v & 0x08) && m->fdc.disk_in[1]) {
+                i82072_insert(&m->fdc, 1, NULL, sparc_clk(&m->cpu));    /* eject (the selected drive's) */
+                if (m->cfg.floppy_ejected) {
+                    m->cfg.floppy_ejected(m->cfg.ctx);
+                }
+            }
             m->aux = (uint8_t)(v & 0x0F);
+            soon(m);
             return 0;
         }
         if (((pa >> 20) & 15) == 2 && !(pa & 0x1000)) {
             i82072_write(&m->fdc, pa & 1, (uint8_t)v, sparc_clk(&m->cpu));
+            soon(m);
+            return 0;
+        }
+        if (((pa >> 20) & 15) == 2) {
+            am79c30_write(&m->audio, pa & 7, (uint8_t)v, sparc_clk(&m->cpu));
             soon(m);
             return 0;
         }
@@ -1016,6 +1054,8 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
     i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_present = fdc_drive };
     i82072_init(&m->fdc, &fdc);
+    const am79c30_config_t audio = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = audio_irq };
+    am79c30_init(&m->audio, &audio);
     const ncr53c90_config_t esp = { .clock_hz = SUN4C_ESP_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = esp_irq,
                                     .dma_to_memory = esp_dma_to_memory, .dma_from_memory = esp_dma_from_memory };
     ncr53c90_init(&m->esp, &esp);
@@ -1064,6 +1104,7 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     z8530_reset(&m->scc[0], sparc_clk(&m->cpu));
     z8530_reset(&m->scc[1], sparc_clk(&m->cpu));
     i82072_reset(&m->fdc, sparc_clk(&m->cpu));
+    am79c30_reset(&m->audio, sparc_clk(&m->cpu));
     s4dma_reset(&m->dma);
     am7990_reset(&m->lance, sparc_clk(&m->cpu));
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */

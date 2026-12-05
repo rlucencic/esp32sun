@@ -19,6 +19,14 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    terminal count): SunOS 4.0.3C's floppies.
 4. Check a real keyboard on the Tab5's terminal (typed through the
    console's `T` so far, which takes the same queue).
+5. The older PROM 1.3 (1989-06-27, `~/Development/sun-dl/2026-12-05/rom/`,
+   known by its CRC since 2026-12-05) on the host: its memory probe, the
+   timer, its banner ("ROM Rev. 1.3"), then two things 2.9 never asked:
+   "The SCSI bus is hung.  Perhaps an external device is turned off." (its
+   SCSI check reads something of the 53C90's we answer differently: find
+   what with `SUN_IO=F8800000-F880003F`) and "Testing audio chip": the AMD
+   79C30A at 0xF7201000, absent (a timeout, "Data Access Exception", the
+   monitor). The audio chip is wanted anyway (phase 6's sound).
 
 ## The Tab5 (2026-12-05): SBus, the terminal, the faster CPU
 

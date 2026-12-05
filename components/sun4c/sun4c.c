@@ -22,10 +22,13 @@ const sun4c_model_info_t *sun4c_model_info(sun4c_model_t model)
 
 /* Dumps seen (CRC-32 of the whole image): Sun's last SPARCstation 1 PROM,
  * 2.9, as archive.org's sunshack_bootroms keeps it (SS1V29.ROM, 128 KB,
- * SHA-1 5e95835f1090ea94859bd005757f0e7b5e86181b)
+ * SHA-1 5e95835f1090ea94859bd005757f0e7b5e86181b); the early 1.3 of
+ * 1989-06-27 (dogemicrosystems.ca's ss1v1.3.bin, 128 KB, SHA-1
+ * 2332fb4d531c19044e96a35b9fb67e23e5b6cc8e)
  */
 static const sun4c_prom_t s_proms[] = {
     { SUN4C_SS1, "2.9", 0xE3F103A9u },
+    { SUN4C_SS1, "1.3", 0x1A8DC5B1u },
 };
 
 uint32_t sun4c_crc32(const uint8_t *data, size_t size)

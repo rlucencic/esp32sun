@@ -13,9 +13,8 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    the Tab5 Keyboard and Bluetooth/USB keyboards on the Type 4, the touch
    screen as the mouse (touchpad), SunView's speed there (the console's
    scroll writes the whole 128 KB through the slow path), the PSRAM left
-   with the framebuffer's 130 KB. Then the cgthree (8 bits, a Bt458: FCode
-   with `fb8-install`, 1 MB of memory, the palette), the Type 4's bell and
-   click (with sound, 3).
+   with the framebuffer's 130 KB (the cgthree's 1 MB: allocated when it's
+   chosen). Then the Type 4's bell and click (with sound, 4).
 2. The drives on the Tab5, what's left (the installed SunOS 4.1.4 booted
    from the SD card to root's login on 2026-12-05, docs/sunos-install.md;
    the machine 73 KB, in internal RAM; the disk's free space and SunOS's
@@ -52,12 +51,16 @@ in sdlsun. Done on the PC (docs/hardware.md has the details and sources):
   slot): the PROM probes it ("at 3,0 bwtwo"), installs it as its console
   (the banner, the logo, "Keyboard Present"); SunOS 4.1.4 attaches it
   ("bwtwo0 at SBus slot 3 0x0 pri 7"), boots to its login on it.
+- **The cgthree** (the same day): 8 bits a pixel, 1 MB, a Bt458 (a word
+  is four bytes to it, the high one first, as NetBSD writes it), its own
+  FCode with `fb8-install`: the PROM's banner with the logo in blue,
+  SunOS's console, SunView in colour (the host runner and sdlsun).
 - **The Type 4 keyboard** (reset, layout, LEDs, make/break/idle, Stop-A)
   and **the mouse** (Mouse Systems, 1200 baud; on a line at another speed a
   garbage character and a break, which SunOS's `ms` module needs to step
   its speed probe from 9600 to 1200), present with a framebuffer.
 - **The glue** (both): the setup row Framebuffer (None, bwtwo: the
-  default), the screen the framebuffer once its video is on (else ttya's
+  default, cgthree), the screen the framebuffer once its video is on (else ttya's
   terminal), the keyboard into what's shown, Pause the abort, the mouse
   (and the Tab5's touchpad), `line_key` a line, the console's `T` on the
   Type 4, `B` Stop-A, `M` and `K`; status rows Screen, Keyboard, Mouse.
@@ -69,7 +72,9 @@ in sdlsun. Done on the PC (docs/hardware.md has the details and sources):
   new Shell Tool from its Shells submenu and typing into it.
 - The host runner: `SUN_FB`, `SUN_FBTEXT` (the screen read in the console
   font), `SUN_FBDUMP`, `SUN_MOUSE`, typing on the keyboard.
-- Tests: chips_test 254 (the bwtwo, the keyboard, the mouse: 42 new),
+- Tests: chips_test 264 (the bwtwo, the cgthree, the keyboard, the mouse:
+  52 new; the cgthree's planted bugs: bytes low first, no address
+  increment, the read mask, the palette's enable, all caught),
   machine_test 133 (t_fb, t_kbd, the mouse's speed: 33 new); planted bugs
   caught (the picture's polarity, the enable not clearing the interrupt,
   a line's key, the idle code, the LED byte, the buttons' order, no
@@ -310,8 +315,8 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
 
 6. **Graphics and input**: a framebuffer (an FCode PROM for it: a dump or
    our own), the Type 4 keyboard and the mouse. Done on the PC 2026-12-05
-   (above): the bwtwo with our own FCode, the keyboard, the mouse, SunView.
-   Left: the Tab5's check (Next 1), the cgthree.
+   (above): the bwtwo and the cgthree with our own FCode, the keyboard, the
+   mouse, SunView. Left: the Tab5's check (Next 1).
 
 7. **Networking and speed**: the LANCE (TAP, a packet file), profiles on
    the Pi, a Mac and a Ryzen; a faster interpreter only then. The LANCE

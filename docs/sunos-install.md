@@ -121,8 +121,8 @@ waits for the prompt `ss1# `: a bare `#` matched the motd's "#2" and the
 commands typed ahead went into tset's flush (the tar unpacked into / once).
 
 The image (not in git): `~/Development/sun-dl/2026-12-05/sunview/sunos414-sunview.img`.
-With the framebuffer (the setup screen's Framebuffer: bwtwo, the default)
-and that image in sd0: `boot disk` (or `setenv boot-device disk` and
+With a framebuffer (the setup screen's Framebuffer: bwtwo, the default, or
+cgthree for colour) and that image in sd0: `boot disk` (or `setenv boot-device disk` and
 `setenv diag-switch? false` once), log in as root, `sunview`: the console
 window, a shelltool, the clock, the icons. The mouse's first moves go to
 SunOS's speed probe (hardware.md: 9600, 4800, then 1200 baud, then eight

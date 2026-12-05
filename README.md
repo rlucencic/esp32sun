@@ -11,8 +11,8 @@
 
 The boot PROM 2.9 probes its devices, prints its banner and runs to its `ok` prompt, at about
 17-20% of a real SPARCstation 1's speed on the Tab5 so far. SunOS 4.1.4, installed from its CD
-onto a disk image, boots from the SD card to its login. A bwtwo framebuffer in SBus slot 3 (its
-FCode PROM our own: `tools/fcode`) carries the PROM's and SunOS's console and SunView, with the
+onto a disk image, boots from the SD card to its login. A bwtwo or cgthree framebuffer in SBus slot 3
+(their FCode PROMs our own: `tools/fcode`) carries the PROM's and SunOS's console and SunView, with the
 Type 4 keyboard and the mouse (checked in [sdlsun](https://github.com/rlucencic/sdlsun) so far,
 not yet on the board); without it (the setup's Framebuffer: None) the screen is a terminal
 plugged into the serial port ttya, in Sun's console font. SCSI disks, a CD-ROM and the floppy

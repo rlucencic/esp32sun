@@ -458,7 +458,7 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
 - No freely licensed sun4c firmware exists; Sun's PROM images and SunOS 4.x
   are proprietary (OpenBIOS's sparc32 port is sun4m, QEMU's).
 
-## SBus slot 3: a framebuffer card, the bwtwo [SBUS; FC2; NB; P29; S414]
+## SBus slot 3: a framebuffer card, the bwtwo or the cgthree [SBUS; FC2; NB; P29; S414]
 
 - **Our own FCode, not a dump** (2026-12-05): the card needs FCode (above),
   and an FCode program of ours ships with the emulator (MIT), so nobody
@@ -493,7 +493,30 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
 - The vertical retrace at 66 Hz sets the status's bit 7 and interrupts
   while the control's interrupt enable is set; clearing the enable clears
   it (assumed: the cgthree driver's way, the documents say nothing).
-- SunOS 4.1.4's GENERIC attaches it: "bwtwo0 at SBus slot 3 0x0 pri 7",
+- **The cgthree** (2026-12-05): the same layout with 8 bits a pixel, 1152
+  bytes a line, 1 MB of memory (repeated to 0xBFFFFF), status 0x31 (ID 1,
+  colour), and a Brooktree Bt458 in the DAC's four words: +0 address, +4
+  colour map, +8 control (the register the address selects: 4 read mask, 5
+  blink mask, 6 command, 7 test), +0xC overlay map. The card hands a
+  word's four bytes to the DAC one after another, the high one first
+  (NetBSD's cgthree.c writes the map as packed words, "this overwrites R
+  of color 1"; BT_INIT with shift 0) [NBK]; a byte is one DAC write. The
+  colour map: R, G, B at the address, then the next. Our FCode
+  (`tools/fcode/cgthree.fth`, 687 bytes): reg 3 0 0x900000, depth 8,
+  linebytes 1152; the install sets the command (0x73) and read mask (0xFF)
+  and colours 0 white, 255 black, 1 the logo's blue (as [FC2]'s sample
+  display driver does), then `fb8-install`. The PROM draws its banner and
+  text on it (0xFF on 0); SunOS 4.1.4's cgthree driver loads SunView's
+  colour maps through the Bt458 (SunView in colour: the tinted console,
+  tools and icons; 2026-12-05, host runner and sdlsun).
+- Emulated (`sbusfb.c`, the cgthree): the Bt458's address, colour map with
+  its R/G/B cycle and auto-increment, read mask and command (with the
+  palette off: overlay colour 0), reads of them; the picture through the
+  read mask and the palette (kept as RGB565 in the host's block); a
+  palette or command change redraws every line. Not: blinking, the
+  overlay planes (the cgthree's overlay inputs taken as 0), the test
+  register.
+- SunOS 4.1.4's GENERIC attaches the bwtwo: "bwtwo0 at SBus slot 3 0x0 pri 7",
   /dev/fb and /dev/bwtwo0, its console on it through the PROM, SunView on
   it (2026-12-05, sdlsun and the host runner) [S414].
 - Emulated (`sbusfb.c`): the above; the memory is the host's block (PSRAM
@@ -557,9 +580,11 @@ QEMU: sun4c removed in 2013, sun4m only.
 
 ## Open questions
 
-The framebuffer (2026-12-05): the real bwtwo's reg size and model string
-(ours: 0x820000, "esp32sun,bwtwo"), what its status register's ID nibble
-holds on an SBus card (2 taken), how its vertical retrace interrupt is
+The framebuffer (2026-12-05): the real bwtwo's and cgthree's reg sizes and
+model strings (ours: 0x820000 and 0x900000, "esp32sun,..."), what their
+status register's ID nibble holds on an SBus card (2 and 1 taken), whether
+the cgthree's Bt458 reads back through the same byte serialization, how
+their vertical retrace interrupt is
 cleared, and what it decodes above 128 KB of memory; the Type 4's reset
 timing (answered at once here) and what it does with unknown commands.
 

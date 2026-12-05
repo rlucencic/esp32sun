@@ -4,10 +4,11 @@ SPARC   := ../../sparc
 SUN4C   := ..
 Z8530   := ../../../../esp32emu/components/z8530
 SCSI    := ../../../../esp32emu/components/scsi
+TERM    := ../../../../esp32emu/components/term
 BUILD   := build
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include -I$(Z8530)/include -I$(SCSI)/include
-SRCS    := host_main.c $(wildcard $(SUN4C)/*.c) $(Z8530)/z8530.c $(SCSI)/scsi.c $(SPARC)/sparc.c $(SPARC)/sparc_dis.c
-HDRS    := $(wildcard $(SUN4C)/include/*.h) $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(SPARC)/include/sparc.h
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SUN4C)/include -I$(SPARC)/include -I$(Z8530)/include -I$(SCSI)/include -I$(TERM)/include
+SRCS    := host_main.c $(wildcard $(SUN4C)/*.c) $(Z8530)/z8530.c $(SCSI)/scsi.c $(wildcard $(TERM)/*.c) $(SPARC)/sparc.c $(SPARC)/sparc_dis.c
+HDRS    := $(wildcard $(SUN4C)/include/*.h) $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(TERM)/include/term.h $(SPARC)/include/sparc.h
 
 $(BUILD)/sun_host: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)

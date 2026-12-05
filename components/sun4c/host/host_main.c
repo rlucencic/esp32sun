@@ -16,6 +16,16 @@
  *   SUN_SD0=<image>    a SCSI disk at target 3 (sd0), read and written in place
  *   SUN_SD1=<image>    ... at target 1 (sd1)
  *   SUN_CD=<image>     the CD-ROM at target 6 (sr0), read only
+ *   SUN_FD=<image>     a diskette in the floppy drive (1.44 MB or 720 KB), read and written in place
+ *   SUN_SCRIPT=<file>  typing that waits for ttya: lines "<text>|<typed>[|<ms>]", each
+ *                      waiting for <text> in ttya's output since the last line's
+ *                      match, then typing (\r Return, \B a break) <ms> later (default
+ *                      300); an empty <text> doesn't wait; # comments (\# a #)
+ *   SUN_UNTIL=<text>   the run ends when ttya prints it (after the script's lines)
+ *   SUN_NVRAM=<file>   the NVRAM kept in a file (read if there, written at the end); else a
+ *                      new one each run (the PROM then sets its defaults and the clock to 1968)
+ *   SUN_SCREEN         a VT100 terminal on ttya (esp32emu's term), its screen printed
+ *                      at the end (curses programs: suninstall)
  *
  * ttya's output goes to stdout as it's sent (the traces too).
  */
@@ -26,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "sun4c.h"
+#include "term.h"
 
 static sun4c_t s_m;
 static uint8_t *s_ram;
@@ -42,13 +53,107 @@ static uint64_t s_count;
 static struct { uint32_t pc, insn; } s_ring[RING_MAX];
 static int s_ring_n = 32;
 
+/* ttya's output since the script's last match (and SUN_UNTIL's) */
+static char s_seen[16384];
+static int s_seen_n;
+static term_t s_term;
+
 static void serial_tx(void *ctx, int line, uint8_t byte)
 {
     (void)ctx;
     if (line == SUN4C_TTYA) {
         putchar(byte);
         fflush(stdout);
+        term_put(&s_term, byte);
+        if (s_seen_n == (int)sizeof(s_seen) - 1) {
+            memmove(s_seen, s_seen + 8192, sizeof(s_seen) - 1 - 8192);
+            s_seen_n -= 8192;
+        }
+        s_seen[s_seen_n++] = (char)(byte ? byte : ' ');
+        s_seen[s_seen_n] = 0;
     }
+}
+
+/* SUN_SCRIPT's lines */
+typedef struct {
+    char wait[128];
+    char text[256];
+    double delay_ms;
+} script_line_t;
+
+static script_line_t *s_script;
+static int s_script_n, s_script_next;
+
+static void unescape(const char *p, char *out, size_t max)
+{
+    size_t n = 0;
+    while (*p && n + 1 < max) {
+        if (p[0] == '\\' && (p[1] == 'r' || p[1] == 'n')) {
+            out[n++] = '\r';
+            p += 2;
+        } else if (p[0] == '\\' && p[1] == 'B') {
+            out[n++] = '\001';
+            p += 2;
+        } else if (p[0] == '\\' && p[1] == 'e') {
+            out[n++] = 27;
+            p += 2;
+        } else if (p[0] == '\\' && p[1] == '#') {
+            out[n++] = '#';
+            p += 2;
+        } else if (p[0] == '\\' && p[1] == '\\') {
+            out[n++] = '\\';
+            p += 2;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = 0;
+}
+
+static void load_script(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        if (line[0] == '#' || !strchr(line, '|')) {
+            continue;
+        }
+        s_script = realloc(s_script, (size_t)(s_script_n + 1) * sizeof(*s_script));
+        script_line_t *l = &s_script[s_script_n++];
+        char *bar = strchr(line, '|');
+        *bar = 0;
+        char *text = bar + 1, *bar2 = strchr(text, '|');
+        l->delay_ms = 300;
+        if (bar2) {
+            *bar2 = 0;
+            l->delay_ms = atof(bar2 + 1);
+        }
+        unescape(line, l->wait, sizeof(l->wait));
+        unescape(text, l->text, sizeof(l->text));
+    }
+    fclose(f);
+}
+
+static void print_screen(void)
+{
+    fprintf(stderr, "---- screen ----\n");
+    for (int y = 0; y < TERM_ROWS; y++) {
+        int n = TERM_COLS;
+        while (n > 0 && (s_term.cell[y][n - 1] == ' ' || s_term.cell[y][n - 1] == 0)) {
+            n--;
+        }
+        for (int x = 0; x < n; x++) {
+            uint8_t c = s_term.cell[y][x];
+            fputc(c >= 0x20 && c < 0x7F ? c : ' ', stderr);
+        }
+        fputc('\n', stderr);
+    }
+    fprintf(stderr, "----------------\n");
 }
 
 /* SUN_TYPE's entries */
@@ -118,6 +223,28 @@ static bool attach_drive(int id, const char *path, bool cdrom)
     fprintf(stderr, "SCSI target %d: %s, %s %s, %llu bytes\n", id, path, d.vendor, d.product,
             (unsigned long long)st.st_size);
     return true;
+}
+
+/* ---- The diskette ---- */
+
+static int s_fd_fd = -1;
+
+static bool floppy_read(void *ctx, uint32_t offset, uint8_t *buf, uint32_t bytes)
+{
+    (void)ctx;
+    return pread(s_fd_fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool floppy_write(void *ctx, uint32_t offset, const uint8_t *buf, uint32_t bytes)
+{
+    (void)ctx;
+    return pwrite(s_fd_fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static void floppy_ejected(void *ctx)
+{
+    (void)ctx;
+    fprintf(stderr, "the diskette ejected\n");
 }
 
 /* The clock: 2026-12-04 00:00 UTC at power-on, then the machine's time (runs that match) */
@@ -235,8 +362,19 @@ int main(int argc, char **argv)
             cfg.scsi[drives[i].id] = &s_scsi[drives[i].id];
         }
     }
-    /* a new NVRAM each run (an ID PROM for tests: 08:00:20:C0:FF:EE, serial 1) */
+    /* a new NVRAM each run (an ID PROM for tests: 08:00:20:C0:FF:EE, serial 1), or SUN_NVRAM's */
     sun4c_nvram_new(s_nvram, SUN4C_SS1, (const uint8_t[]){ 0x08, 0x00, 0x20, 0xC0, 0xFF, 0xEE }, 1796342400, 1);
+    const char *nvram_file = getenv("SUN_NVRAM");
+    if (nvram_file) {
+        FILE *nf = fopen(nvram_file, "rb");
+        if (nf) {
+            if (fread(s_nvram, 1, sizeof(s_nvram), nf) != sizeof(s_nvram)) {
+                fprintf(stderr, "%s: short; a new NVRAM\n", nvram_file);
+                sun4c_nvram_new(s_nvram, SUN4C_SS1, (const uint8_t[]){ 0x08, 0x00, 0x20, 0xC0, 0xFF, 0xEE }, 1796342400, 1);
+            }
+            fclose(nf);
+        }
+    }
     if (n != sun4c_model_info(SUN4C_SS1)->prom_bytes) {
         fprintf(stderr, "%s: %zu bytes, not the SPARCstation 1's %u\n", argv[1], n,
                 (unsigned)sun4c_model_info(SUN4C_SS1)->prom_bytes);
@@ -249,8 +387,28 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++) {
         cfg.set_ram[i] = s_ram + ((size_t)i << 24);
     }
+    cfg.floppy_ejected = floppy_ejected;
     sun4c_init(&s_m, &cfg);
     s_m.cpu.hook = hook;
+    if ((e = getenv("SUN_FD")) && *e) {
+        struct stat st;
+        i82072_diskette_t d;
+        bool rw = true;
+        s_fd_fd = open(e, O_RDWR);
+        if (s_fd_fd < 0) {
+            s_fd_fd = open(e, O_RDONLY);
+            rw = false;
+        }
+        if (s_fd_fd < 0 || fstat(s_fd_fd, &st) != 0 || !i82072_diskette_geometry((uint32_t)st.st_size, &d)) {
+            fprintf(stderr, "%s: not a 1.44 MB or 720 KB diskette image\n", e);
+            return 1;
+        }
+        d.read = floppy_read;
+        d.write = floppy_write;
+        d.write_protected = !rw;
+        sun4c_floppy_insert(&s_m, &d);
+        fprintf(stderr, "diskette: %s, %u x %u x %u at %u kbit/s\n", e, d.cylinders, d.heads, d.sectors, d.kbps);
+    }
     if ((e = getenv("SUN_IO"))) {
         char *dash;
         s_m.io_trace_lo = (uint32_t)strtoul(e, &dash, 16);
@@ -259,10 +417,55 @@ int main(int argc, char **argv)
     const sun4c_prom_t *known = sun4c_prom_identify(s_prom, n);
     fprintf(stderr, "boot PROM %s, %u MB\n", known ? known->version : "not known", mb);
 
+    term_init(&s_term, 1152, 900, 0xFFFF, 0x0000);
+    if ((e = getenv("SUN_SCRIPT"))) {
+        load_script(e);
+    }
+    const char *until = getenv("SUN_UNTIL");
+    bool screen = getenv("SUN_SCREEN") != NULL;
+    uint64_t script_at = 0;                 /* when the matched line's text goes in (0: not matched yet) */
+
     uint64_t end = (uint64_t)(ms * 1000.0 * s_m.clk_us);
     s_m.hold_error = s_stop_error;
     while (sparc_clk(&s_m.cpu) < end && !s_stopped && !s_m.cpu.error_mode) {
+        if (s_script_next < s_script_n) {
+            script_line_t *l = &s_script[s_script_next];
+            if (!script_at && (!l->wait[0] || strstr(s_seen, l->wait))) {
+                script_at = sparc_clk(&s_m.cpu) + (uint64_t)(l->delay_ms * 1000.0 * s_m.clk_us);
+                fprintf(stderr, "[%10.3f ms] script %d: \"%s\" seen\n",
+                        (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0, s_script_next + 1, l->wait);
+                s_seen_n = 0;
+                s_seen[0] = 0;
+            }
+            if (script_at && sparc_clk(&s_m.cpu) >= script_at) {
+                for (const char *t = l->text; *t; t++) {
+                    if (*t == '\001') {
+                        sun4c_serial_break(&s_m, SUN4C_TTYA, true);
+                        sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 10000 * s_m.clk_us);
+                        sun4c_serial_break(&s_m, SUN4C_TTYA, false);
+                    } else {
+                        while (!sun4c_serial_input(&s_m, SUN4C_TTYA, (uint8_t)*t)) {
+                            sun4c_run(&s_m, sparc_clk(&s_m.cpu) + 2000 * s_m.clk_us);
+                        }
+                    }
+                }
+                script_at = 0;
+                s_script_next++;
+                continue;
+            }
+        } else if (until && strstr(s_seen, until)) {
+            fprintf(stderr, "[%10.3f ms] \"%s\" seen: the end\n", (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0,
+                    until);
+            break;
+        }
         uint64_t to = end;
+        if (s_script_n || until) {          /* (looked at every 20 ms) */
+            uint64_t step = sparc_clk(&s_m.cpu) + 20000ull * s_m.clk_us;
+            to = step < to ? step : to;
+            if (script_at && script_at < to) {
+                to = script_at;
+            }
+        }
         if (s_type_next < s_type_n) {
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
             if (at <= sparc_clk(&s_m.cpu)) {
@@ -287,6 +490,18 @@ int main(int argc, char **argv)
     }
     ring();
     state();
+    if (screen) {
+        print_screen();
+    }
+    if (nvram_file) {
+        FILE *nf = fopen(nvram_file, "wb");
+        if (!nf || fwrite(s_nvram, 1, sizeof(s_nvram), nf) != sizeof(s_nvram)) {
+            perror(nvram_file);
+        }
+        if (nf) {
+            fclose(nf);
+        }
+    }
     free(s_ram);
     return 0;
 }

@@ -7,14 +7,19 @@ dependencies and risks: [docs/plan.md](docs/plan.md); the hardware:
 the cores moved here (2026-12-04, the user's order: the Tab5 first).
 
 **Next**, in order:
-1. SBus slot 0's on-board devices as the PROM probes them ("Probing
-   /sbus@1,f8000000 at 0,0  dma  esp": the DMA engine at 0xF8400000 times
-   out): the DMA engine (LSI 64854's registers), the ESP 53C90 and the
-   LANCE answering as the hardware does, so the PROM gets to its banner;
-   then SCSI disks and SunOS (phase 5).
-2. Speed on the Tab5 (below): the interpreter's own cost first, then the
+1. SBus slot 0 on the Tab5: built without warnings, not flashed yet
+   (2026-12-05). Check the banner on ttya, the network boot's "Lost
+   Carrier" lines, the console's `B` (a break: the PROM's monitor, then
+   `n` for `ok`), and the time to the banner (~9 s of the SS1's time; on
+   the board at 8-9% speed, minutes).
+2. SCSI disks (phase 5): targets on the 53C90's bus (raw images; the
+   selection answered, the initiator commands and the information
+   phases, data through the S4-DMA's channel, the disk command set),
+   then `boot disk` and SunOS 4.1.4's CD image. The PROM's boot already
+   selects targets 3 and 1 (now they time out).
+3. Speed on the Tab5 (below): the interpreter's own cost first, then the
    question of a translating core as esp32ami's 68EC020 got.
-3. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
+4. Floppy images on the 82072 (READ ID, READ/WRITE DATA, FORMAT with a
    diskette: index pulses, sectors through the FIFO in non-DMA mode, the
    terminal count): SunOS 4.0.3C's floppies.
 
@@ -127,16 +132,78 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    and goes on to the SBus, where the DMA engine is the next absent device:
    "Probing /sbus@1,f8000000 at 0,0  dma  esp  Data Access Exception", on
    the PC and on the Tab5 (2026-12-05).
+   Done 2026-12-05: SBus slot 0's three chips, from their documents
+   (docs/hardware.md): Sun's S4-DMA gate array (`s4dma.c`: the ID word
+   0xFE810101, the CSR with the SS1's ID 1000 and RESET at power-on, the
+   address and byte counters, packing and unpacking, DRAIN, FLUSH, the
+   ESP's interrupt through INT_EN to level 3, DVMA in context 0), the NCR
+   53C90 ESP (`ncr53c90.c`, 25 MHz as the PROM's device tree says: the
+   registers, the FIFO, the command register's stacking, stacked
+   interrupts, Reset Chip, the SCSI bus reset, selections that time out
+   with nobody on the bus) and the AMD Am7990 LANCE (`am7990.c`: RAP/RDP,
+   CSR0-3, the initialization block by DMA, the rings, no transceiver:
+   LCAR and CERR on every frame; internal loopback back into the receive
+   ring), on level 5. **The PROM 2.9 passes its SBus probe and prints its
+   banner** (the PC, the host runner and sdlsun headless; not flashed):
+
+   ```
+   Starting real time clock...
+   Incorrect configuration checksum;
+   Setting NVRAM parameters to default values.
+   Setting diag-switch? NVRAM parameter to true
+   Probing /sbus@1,f8000000 at 0,0  dma esp sd st le
+   Probing /sbus@1,f8000000 at 1,0  Nothing there
+   Probing /sbus@1,f8000000 at 2,0  Nothing there
+   Probing /sbus@1,f8000000 at 3,0  Nothing there
+   screen not found.
+   Can't open input device.
+   Keyboard not present.  Using tty for input and output.
+   Starting real time clock...
+   (the seven lines above from "Incorrect configuration checksum" again)
+
+   SPARCstation 1, No Keyboard
+   ROM Rev. 2.9, 16 MB memory installed, Serial #1.
+   Ethernet address 8:0:20:c0:ff:ee, Host ID: 51000001.
+
+
+   Initializing   4 megs of memory at addr   3000000   3   2   1   0
+   (the same for 2000000, 1000000 and 0, each line overwritten by the next)
+   Boot device: /sbus/le@0,c00000   File and args:
+   Lost Carrier  (transceiver cable problem?)
+   ARP/RARP send failed.  Check Ethernet cable and transceiver.
+   (the last two lines again at 13.8, 18.0, 26.3 s, ...)
+   ```
+
+   (the host runner's ID PROM: serial 1, 08:00:20:C0:FF:EE; the PROM
+   sends a NUL after each probed name). With
+   diag-switch? true (a new NVRAM) it selects SCSI targets 3 and 1 (each
+   times out after 241 ms), tests the memory, runs the LANCE's internal
+   loopback test (passed: no complaint) and boots from the network,
+   retrying the RARP as a real SS1 without a cable does. A break on ttya
+   (`sun4c_serial_break()`; the host runner's `\B`, the board console's
+   `B`) gives the monitor, `n` then `ok` (`.attributes` there gave the
+   ESP's clock). `chips_test`: 134 checks (79 new; six planted bugs
+   caught: the timeout's clock factor, a lost stacked interrupt, the pack
+   order, ERR_PEND not stopping the channel, LCAR, the CRC's inversion);
+   `machine_test`: 100 (`t_sbus`, 13: the ID word, the CSR, the ESP's
+   interrupt at level 3 through INT_EN, the LANCE's ports, slot 1 timing
+   out; a planted register shift, interrupt level and slot decode
+   caught). Phase 4's goal (the banner, `ok`, the probes and the
+   power-on tests diag-switch? runs) is reached on the PC.
 
 5. **Storage and SunOS**: DMA, the 53C90, SCSI disks and a CD-ROM, `boot`,
    SunOS 4.1.4's installation from its CD image (4.0.3C's floppies need the
-   82072).
+   82072). Under way: the S4-DMA's channel and the 53C90 answer
+   (2026-12-05); no SCSI targets yet (the 53C90's data phases and DMA
+   port aren't modelled: no command reaches one without a target).
 
 6. **Graphics and input**: a framebuffer (an FCode PROM for it: a dump or
    our own), the Type 4 keyboard and the mouse.
 
 7. **Networking and speed**: the LANCE (TAP, a packet file), profiles on
-   the Pi, a Mac and a Ryzen; a faster interpreter only then.
+   the Pi, a Mac and a Ryzen; a faster interpreter only then. The LANCE
+   answers with no network attached since 2026-12-05 (no collisions,
+   BABL or external loopback's return modelled); a transceiver is next.
 
 ## The order (the user, 2026-12-04)
 

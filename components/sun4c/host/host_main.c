@@ -11,7 +11,8 @@
  *   SUN_STOP=<pc>      stop when the CPU gets there (the ring and the state)
  *   SUN_STOP_ERROR     stop at the CPU's error mode instead of the watchdog reset
  *   SUN_IO=<lo>-<hi>   type 1 accesses between those addresses logged (hex, as 0xFxxxxxxx)
- *   SUN_TYPE=<ms>:<text>[;...]   typed into ttya at those times (\r Return, \n too)
+ *   SUN_TYPE=<ms>:<text>[;...]   typed into ttya at those times (\r Return, \n too;
+ *                      \B a break: held 10 ms, the console's abort)
  *
  * ttya's output goes to stdout as it's sent (the traces too).
  */
@@ -60,6 +61,9 @@ static void parse_type(const char *spec)
         while (*p && *p != ';' && n < 255) {
             if (p[0] == '\\' && (p[1] == 'r' || p[1] == 'n')) {
                 s_type[s_type_n].text[n++] = '\r';
+                p += 2;
+            } else if (p[0] == '\\' && p[1] == 'B') {
+                s_type[s_type_n].text[n++] = '\001';   /* (a break) */
                 p += 2;
             } else {
                 s_type[s_type_n].text[n++] = *p++;
@@ -207,7 +211,13 @@ int main(int argc, char **argv)
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
             if (at <= s_m.cpu.clk) {
                 for (const char *t = s_type[s_type_next].text; *t; t++) {
-                    sun4c_serial_input(&s_m, SUN4C_TTYA, (uint8_t)*t);
+                    if (*t == '\001') {
+                        sun4c_serial_break(&s_m, SUN4C_TTYA, true);
+                        sun4c_run(&s_m, s_m.cpu.clk + 10000 * s_m.clk_us);
+                        sun4c_serial_break(&s_m, SUN4C_TTYA, false);
+                    } else {
+                        sun4c_serial_input(&s_m, SUN4C_TTYA, (uint8_t)*t);
+                    }
                 }
                 s_type_next++;
                 continue;

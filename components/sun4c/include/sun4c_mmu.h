@@ -59,13 +59,18 @@ enum { SUN4C_READ, SUN4C_WRITE, SUN4C_FETCH };
 /* A virtual address's segment map entry and page table entry (in the
  * current context; NULL for an address in the hole)
  */
-static inline uint32_t *sun4c_mmu_pte(sun4c_mmu_t *m, uint32_t va)
+static inline uint32_t *sun4c_mmu_pte_in(sun4c_mmu_t *m, int ctx, uint32_t va)
 {
     if (((va >> 29) + 1) & 6) {             /* (VA31:29 neither 000 nor 111) */
         return 0;
     }
-    uint8_t pmeg = m->segmap[m->ctx][(va >> 18) & 0xFFF];
+    uint8_t pmeg = m->segmap[ctx][(va >> 18) & 0xFFF];
     return &m->pte[pmeg][(va >> 12) & 63];
+}
+
+static inline uint32_t *sun4c_mmu_pte(sun4c_mmu_t *m, uint32_t va)
+{
+    return sun4c_mmu_pte_in(m, m->ctx, va);
 }
 
 /* An access through the MMU: 0 and the physical address (28 bits) with its

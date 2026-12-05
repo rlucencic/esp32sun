@@ -104,6 +104,7 @@ int main(int argc, char **argv)
     check(sun4c_peek_phys(&s_m, 0x0C00000) == 0x01, "mem: set 0 at 12 MB (a mirror) by peek");
     check(sun4c_peek_phys(&s_m, 0x2000000) == -1, "mem: an empty set by peek");
     run(dir, "timer", 16, ram);
+    run(dir, "sbus", 16, ram);
     run(dir, "reset", 16, ram);
     check(s_m.resets == 3, "reset: power-on, watchdog, software");
 

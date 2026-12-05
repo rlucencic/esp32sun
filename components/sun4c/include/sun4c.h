@@ -17,7 +17,10 @@
  * and ttyb, the keyboard and mouse lines), the NVRAM and clock (mk48t02.h)
  * the auxiliary register (the LED, the floppy drive's select and terminal
  * count), the 82072 floppy controller (i82072.h; the drive without a
- * diskette so far). Every other device is absent:
+ * diskette so far), SBus slot 0 (s4dma.h: the S4-DMA's ID word and SCSI
+ * DMA channel; ncr53c90.h: the ESP, no SCSI targets yet; am7990.h: the
+ * LANCE, no network yet), DVMA in context 0. Every other device (SBus
+ * slots 1-3 among them) is absent:
  * an access times out (as on a machine without it), once logged.
  *
  * Time: the CPU's clocks (sparc_t.clk) since power-on.
@@ -30,6 +33,9 @@
 #include "z8530.h"
 #include "mk48t02.h"
 #include "i82072.h"
+#include "s4dma.h"
+#include "ncr53c90.h"
+#include "am7990.h"
 
 typedef enum {
     SUN4C_SS1,                      /* SPARCstation 1, Sun 4/60 */
@@ -151,6 +157,9 @@ typedef struct sun4c {
     mk48t02_t nvram;                /* the NVRAM and clock, the ID PROM in it (0xF2000000) */
     uint8_t aux;                    /* the auxiliary register's outputs (3 select, 2 TC, 1 eject, 0 LED) */
     i82072_t fdc;                   /* the floppy controller (0xF7200000) */
+    s4dma_t dma;                    /* SBus slot 0's S4-DMA: the ID word, the SCSI DMA channel (0xF8400000) */
+    ncr53c90_t esp;                 /* the ESP SCSI controller (0xF8800000) */
+    am7990_t lance;                 /* the LANCE Ethernet controller (0xF8C00000) */
     /* Type 1 accesses (as 0xFxxxxxxx) logged between these: 0 none */
     uint32_t io_trace_lo, io_trace_hi;
     uint32_t cache_tag[4096];
@@ -169,6 +178,10 @@ void sun4c_irq(sun4c_t *m, int level, unsigned source, bool on);
  * false if its queue is full
  */
 bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte);
+/* A break on a serial line's receiver (on: the line held at space), the
+ * console's abort when ttya is the console
+ */
+void sun4c_serial_break(sun4c_t *m, int line, bool on);
 
 /* A new NVRAM: zeros (the PROM sets its defaults), the ID PROM with the
  * model's machine type, an Ethernet address (Sun's 08:00:20 and three

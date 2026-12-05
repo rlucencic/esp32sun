@@ -28,6 +28,11 @@ static const char *const s_dev_names[] = {
     "an address space with nothing in it", "system space's reserved addresses", "VME space (type 2-3)",
 };
 
+/* The ESP's CLK: 25 MHz, the PROM 2.9's /sbus/esp clock-frequency property
+ * (its clock conversion factor 5 agrees: 20.01-25 MHz)
+ */
+#define SUN4C_ESP_HZ    25000000u
+
 /* An absent device: a timeout, its first access logged */
 static int absent(sun4c_t *m, int dev, uint32_t addr)
 {
@@ -137,7 +142,11 @@ static void plan_events(sun4c_t *m)
         t = s < t ? s : t;
     }
     uint64_t f = i82072_next_event(&m->fdc);
-    m->next_event = f < t ? f : t;
+    t = f < t ? f : t;
+    uint64_t e = ncr53c90_next_event(&m->esp);
+    t = e < t ? e : t;
+    uint64_t l = am7990_next_event(&m->lance);
+    m->next_event = l < t ? l : t;
 }
 
 /* The counters' and the SCCs' events due by now */
@@ -150,6 +159,12 @@ static void events(sun4c_t *m)
     }
     if (i82072_next_event(&m->fdc) <= m->cpu.clk) {
         i82072_sync(&m->fdc, m->cpu.clk);
+    }
+    if (ncr53c90_next_event(&m->esp) <= m->cpu.clk) {
+        ncr53c90_sync(&m->esp, m->cpu.clk);
+    }
+    if (am7990_next_event(&m->lance) <= m->cpu.clk) {
+        am7990_sync(&m->lance, m->cpu.clk);
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
@@ -265,6 +280,14 @@ bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte)
     return ok;
 }
 
+void sun4c_serial_break(sun4c_t *m, int line, bool on)
+{
+    z8530_t *s = &m->scc[line == SUN4C_TTYA || line == SUN4C_TTYB ? 1 : 0];
+    int ch = line == SUN4C_TTYA || line == SUN4C_KEYBOARD ? Z8530_A : Z8530_B;
+    z8530_set_lines(s, ch, true, true, on, m->cpu.clk);     /* (DCD and CTS stay asserted) */
+    plan_events(m);
+}
+
 /* ---- The floppy controller (PM 4.2.1.8): the 82072 at 0xF7200000 (A0 =
  * PA0), level 11. The drive answers when the controller selects unit 1 (or
  * 3, the PM says) and the auxiliary register's bit 3 selects it ---- */
@@ -345,6 +368,160 @@ static inline uint32_t prom_word(const sun4c_t *m, uint32_t va, int size)
     return be_get(m->cfg.prom + (va & (m->info->prom_bytes - 1)), size);
 }
 
+/* ---- DVMA (PM 4.2.2.1.1, S4-DMA 2.1): a device's virtual address,
+ * translated in context 0 whatever the context register holds, to type 0
+ * memory only. The PM says the SPARCstation 1's only DVMA bus errors are
+ * memory parity errors, and documents nothing for an invalid page or a
+ * write to a read-only one: an invalid page or one that isn't memory is
+ * an error to the device here (the asynchronous error registers left
+ * alone), protection isn't checked; the referenced and modified bits are
+ * set as for the CPU. With the system enable register's DVMA bit clear no
+ * request is granted (the devices wait) ---- */
+
+static bool dvma_enabled(void *ctx)
+{
+    return (((const sun4c_t *)ctx)->sysen & 0x20) != 0;
+}
+
+static uint8_t *dvma_at(sun4c_t *m, uint32_t va, bool write)
+{
+    uint32_t *e = sun4c_mmu_pte_in(&m->mmu, 0, va);
+    if (!e || !(*e & SUN4C_PTE_V) || SUN4C_PTE_TYPE(*e) != 0) {
+        return NULL;
+    }
+    *e |= SUN4C_PTE_A | (write ? SUN4C_PTE_M : 0);
+    bool hole;
+    return ram_at(m, (*e & SUN4C_PTE_PFN) << 12 | (va & 0xFFF), &hole);
+}
+
+static int dvma_read(void *ctx, uint32_t va, uint32_t *word)
+{
+    const uint8_t *p = dvma_at(ctx, va, false);
+    *word = p ? be_get(p, 4) : 0xFFFFFFFFu;
+    return p ? 0 : 1;
+}
+
+static int dvma_write(void *ctx, uint32_t va, int size, uint32_t v)
+{
+    uint8_t *p = dvma_at(ctx, va, true);
+    if (p) {
+        be_put(p, size, v);
+    }
+    return p ? 0 : 1;
+}
+
+/* ---- SBus slot 0 (PM 4.2.2.1; S4-DMA 2.2): the S4-DMA decodes PA23:22, 0
+ * its ID word, 1 its DMA registers (words by PA3:2), 2 the ESP (bytes, its
+ * register at PA5:2), 3 the LANCE (halfwords: RDP, RAP by PA1). PA24 isn't
+ * decoded (the two halves of the slot's 32 MB the same) ---- */
+
+static void dma_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 3, 1, on);
+}
+
+static void dma_device_reset(void *ctx, bool on)
+{
+    sun4c_t *m = ctx;
+    ncr53c90_reset_pin(&m->esp, on, m->cpu.clk);
+}
+
+static void esp_irq(void *ctx, bool on)
+{
+    sun4c_t *m = ctx;
+    s4dma_device_irq(&m->dma, on);
+}
+
+/* The LANCE's memory: its 24-bit addresses with the top byte 0xFF (S4-DMA
+ * 4.0), DVMA a byte at a time
+ */
+static int lance_dma_read(void *ctx, uint32_t addr, uint8_t *buf, int n)
+{
+    for (int i = 0; i < n; i++) {
+        const uint8_t *p = dvma_at(ctx, 0xFF000000u | ((addr + (uint32_t)i) & 0xFFFFFF), false);
+        if (!p) {
+            return 1;
+        }
+        buf[i] = *p;
+    }
+    return 0;
+}
+
+static int lance_dma_write(void *ctx, uint32_t addr, const uint8_t *buf, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint8_t *p = dvma_at(ctx, 0xFF000000u | ((addr + (uint32_t)i) & 0xFFFFFF), true);
+        if (!p) {
+            return 1;
+        }
+        *p = buf[i];
+    }
+    return 0;
+}
+
+static void lance_irq(void *ctx, bool on)
+{
+    sun4c_irq(ctx, 5, 1, on);
+}
+
+static unsigned sbus0_read(sun4c_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    switch ((pa >> 22) & 3) {
+    case 0:
+        *v = lanes_get(S4DMA_SBUS_ID, pa, size);
+        return 0;
+    case 1:
+        *v = lanes_get(s4dma_read(&m->dma, (pa >> 2) & 3), pa, size);
+        return 0;
+    case 2:
+        *v = byte_lanes(ncr53c90_read(&m->esp, (pa >> 2) & 15, m->cpu.clk), size);
+        soon(m);
+        return 0;
+    default:                                            /* the LANCE: RDP at +0, RAP at +2 */
+        if (size == 4) {
+            uint32_t rdp = am7990_read(&m->lance, 0, m->cpu.clk);
+            *v = rdp << 16 | am7990_read(&m->lance, 1, m->cpu.clk);
+        } else {
+            uint16_t r = am7990_read(&m->lance, (pa >> 1) & 1, m->cpu.clk);
+            *v = size == 2 ? r : (uint32_t)(pa & 1 ? r & 0xFF : r >> 8);
+        }
+        soon(m);
+        return 0;
+    }
+}
+
+static unsigned sbus0_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
+{
+    switch ((pa >> 22) & 3) {
+    case 0:
+        return 0;                                       /* (the ID word: read only) */
+    case 1: {
+        int reg = (pa >> 2) & 3;
+        s4dma_write(&m->dma, reg, size == 4 ? v : lanes_put(s4dma_read(&m->dma, reg), pa, size, v));
+        return 0;
+    }
+    case 2:
+        ncr53c90_write(&m->esp, (pa >> 2) & 15, (uint8_t)v, m->cpu.clk);
+        soon(m);
+        return 0;
+    default:
+        if (size == 4) {                                /* (RDP, then RAP) */
+            am7990_write(&m->lance, 0, (uint16_t)(v >> 16), m->cpu.clk);
+            am7990_write(&m->lance, 1, (uint16_t)v, m->cpu.clk);
+        } else {
+            int adr = (pa >> 1) & 1;
+            uint16_t r = (uint16_t)v;
+            if (size == 1) {                            /* a byte: the halfword's other byte kept */
+                uint16_t old = am7990_read(&m->lance, adr, m->cpu.clk);
+                r = pa & 1 ? (uint16_t)((old & 0xFF00) | (v & 0xFF)) : (uint16_t)((old & 0x00FF) | (v & 0xFF) << 8);
+            }
+            am7990_write(&m->lance, adr, r, m->cpu.clk);
+        }
+        soon(m);
+        return 0;
+    }
+}
+
 /* Type 1: on-board I/O (PA27 0, PA26:24 the device) and the SBus slots
  * (PA27 1, PA26:25 the slot). The EPROM takes its address from the virtual
  * address's bits 16:0 (S4: the MMU's PA23:12 ignored)
@@ -363,6 +540,9 @@ static unsigned io_read(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t
 static unsigned io_read_(sun4c_t *m, uint32_t pa, uint32_t va, int size, uint32_t *v)
 {
     if (pa & 0x08000000u) {
+        if (((pa >> 25) & 3) == 0) {
+            return sbus0_read(m, pa, size, v);
+        }
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
     }
     switch ((pa >> 24) & 7) {
@@ -414,6 +594,9 @@ static unsigned io_write(sun4c_t *m, uint32_t pa, int size, uint32_t v)
 {
     io_trace(m, true, pa | 0xF0000000u, size, v);
     if (pa & 0x08000000u) {
+        if (((pa >> 25) & 3) == 0) {
+            return sbus0_write(m, pa, size, v);
+        }
         return absent(m, DEV_SBUS0 + ((pa >> 25) & 3), pa | 0xF0000000u);
     }
     switch ((pa >> 24) & 7) {
@@ -788,6 +971,14 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
     i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_present = fdc_drive };
     i82072_init(&m->fdc, &fdc);
+    const ncr53c90_config_t esp = { .clock_hz = SUN4C_ESP_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = esp_irq };
+    ncr53c90_init(&m->esp, &esp);
+    const am7990_config_t lance = { .time_hz = m->info->cpu_hz, .ctx = m, .dma_read = lance_dma_read,
+                                    .dma_write = lance_dma_write, .dma_granted = dvma_enabled, .irq = lance_irq };
+    am7990_init(&m->lance, &lance);
+    const s4dma_config_t dma = { .ctx = m, .dvma_read = dvma_read, .dvma_write = dvma_write,
+                                 .dvma_enabled = dvma_enabled, .irq = dma_irq, .device_reset = dma_device_reset };
+    s4dma_init(&m->dma, &dma);
     sun4c_reset(m, SUN4C_RESET_POWER);
 }
 
@@ -822,6 +1013,8 @@ void sun4c_reset(sun4c_t *m, sun4c_reset_t kind)
     z8530_reset(&m->scc[0], m->cpu.clk);
     z8530_reset(&m->scc[1], m->cpu.clk);
     i82072_reset(&m->fdc, m->cpu.clk);
+    s4dma_reset(&m->dma);
+    am7990_reset(&m->lance, m->cpu.clk);
     for (int i = 0; i < 2; i++) {                       /* limit 0: free running */
         m->counter[i] = (sun4c_counter_t){ .base_clk = m->cpu.clk, .base_val = 1 };
         counter_plan(m, &m->counter[i]);

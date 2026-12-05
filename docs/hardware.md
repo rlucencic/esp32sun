@@ -20,6 +20,11 @@ Sources:
 - **[NB]** NetBSD, `https://github.com/NetBSD/src/blob/trunk/<path>`
 - **[SBUS]** https://www.bitsavers.org/pdf/sun/sparc/800-5922-10_SBus_Specification_B.0_Dec90.pdf
 - **[I82072]** Intel Microprocessor and Peripheral Handbook vol. II (1987), the 82072 data sheet pp. 3-31 to 3-65 (the PDF's pages 490-532): http://bitsavers.trailing-edge.com/components/intel/_dataBooks/1987_Intel_Microprocessor_and_Peripheral_Handbook_Volume_2.pdf (a copy and its text in `~/Development/sun-dl/2026-12-05/intel/`)
+- **[N90]** NCR's 53C90 Enhanced SCSI Processor data sheet, 1988 NCR Standard Products Data Book pp. 22-48 (the PDF's text lines 860-2190): http://bitsavers.trailing-edge.com/components/ncr_symbios/1988_NCR_Standard_Products_Data_Book.pdf
+- **[N90A]** NCR 53C90A/53C90B Advanced SCSI Controller (1991), for what it says of the 53C90: http://bitsavers.trailing-edge.com/components/ncr_symbios/scsi/53C90/53C90A-53C90B_Advanced_SCSI_Controller_1991.pdf
+- **[LANCE]** AMD Am7990 LANCE Technical Manual (1986): http://bitsavers.trailing-edge.com/components/amd/Am7990/1986_Am7990_Local_Area_Network_Controller_LANCE_Technical_Manual.pdf (also there: `Am7990.pdf`, the data sheet, scanned without text, and the 08496A reference guide)
+- **[NBD]** NetBSD's drivers, as documentation: `sys/dev/sbus/esp_sbus.c`, `sys/dev/ic/ncr53c9x.c`, `ncr53c9xreg.h`, `lsi64854.c`, `am7990.c`, `lance.c` (copies of [NB]'s, with the data sheets and their `pdftotext -layout` text, in `~/Development/sun-dl/2026-12-05/{ncr,amd,nbsd}/`)
+- **[P29]** The boot PROM 2.9 itself: what it asks of a device (the host runner's `SUN_IO`), its device tree's attributes (`.attributes` at `ok`)
 
 ## CPU
 
@@ -136,7 +141,12 @@ Sources:
   ID (8: the SS1's DMA), 15 ILACC, 14 terminal count, 12:11 byte address,
   10 request pending, 9 enable DMA, 8 write, 7 reset, 6 drain, 5 flush, 4
   interrupt enable, 3:2 pack count, 1 error, 0 interrupt [PM; NB
-  sys/dev/ic/lsi64854reg.h].
+  sys/dev/ic/lsi64854reg.h]. Slot 0's chips: below. The PROM's device
+  tree [P29]: `/sbus` clock-frequency 20 MHz, slot-address-bits 25
+  (32 MB a slot); `esp@0,800000` reg 0x40 bytes, clock-frequency 25 MHz,
+  interrupts 3; `dma@0,400000` reg 0x10 bytes; `le@0,c00000` reg 4
+  bytes, interrupts 4 (SBus level: CPU level 5), busmaster-regval 7
+  (CSR3: BSWP, ACON, BCON).
 
 Interrupt levels [PM §5]: 15 asynchronous memory error, 14 counter 1, 13
 audio, 12 the SCCs, 11 floppy, 10 counter 0, 9 SBus 7, 8 SBus 6, 7 video
@@ -169,6 +179,170 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   SPECIFY 03 C2 33 (SRT 4 ms, HUT, HLT, non-DMA), CONFIGURE 13 64 5E 00
   (MOFF 6, MON 4, implied seeks, polling off, threshold 15), then on to
   the SBus.
+
+## SBus slot 0: the S4-DMA gate array [S4 "S4-DMA" 11/2/88; PM 4.2.2.1]
+
+- Sun's gate array between the SBus and the on-board ESP and LANCE, three
+  functions: the slot's ID word, the LANCE's memory interface, a DMA
+  channel for the ESP. It decodes pa(X:Y), PA23:22 here: 00 the ID word
+  (0xFE810101, both documents; an earlier S4-DMA draft of 7/26/88 says
+  1E810101), 01 its registers (words, by PA3:2: CSR, address, byte count,
+  a test register "reserved for testing", its format "not available"),
+  10 the ESP (bytes, its A3-A0 from PA5:2; 0x30-0x3C reserved), 11 the
+  LANCE (halfwords, RDP at +0 and RAP at +2 by PA1). Every slave access
+  is acknowledged as 32-bit (ack32).
+- CSR (S4 5.3): 0 INT_PEND (the ESP's INT or TC), 1 ERR_PEND (a memory
+  error: the channel stops until FLUSH), 3:2 PACK_CNT, 4 INT_EN (the
+  ESP's interrupt onto the SBus, level 3; ERR_PEND interrupts too), 5
+  FLUSH (write only: PACK_CNT, ERR_PEND, TC to 0, the unpack register
+  invalid), 6 DRAIN (packed bytes to memory; clears itself), 7 RESET (a
+  hardware reset of the channel and the ESP's RESET pin; stays 1 until
+  written 0), 8 WRITE (1: to memory), 9 EN_DMA, 10 REQ_PEND, 12:11
+  BYTE_ADDR, 13 EN_CNT, 14 TC, 15 ILACC (0: the LANCE), 27:16 read 0,
+  31:28 the ID 1000. Power-on or RESET: everything 0 but RESET, which
+  reads 1 (the PROM reads 0x80000080 first).
+- The address counter: 24 bits count, the top byte latched (DVMA in
+  context 0); to memory it goes on by the size written (1 or 4), from
+  memory by 4 with every read an aligned word. BYTE_ADDR takes the
+  address's low bits when it's written and counts each byte; a leading
+  fragment goes to memory a byte at a time until aligned, then four bytes
+  make a word write; DRAIN writes what's left and leaves the address past
+  it. The byte counter (24 bits, EN_CNT; "not used with the ESP SCSI
+  chip"): TC at its 1 to 0 step, then locked until written. PM and S4
+  differ on what clears TC's INT_PEND (the CSR's read, or only FLUSH and
+  a reset): S4's taken.
+- The LANCE's 24-bit addresses get the top byte 0xFF (S4 4.0): DVMA at
+  0xFF000000 up, in context 0.
+- Emulated (2026-12-05, `s4dma.c`): all of the above; memory accesses
+  complete at once (REQ_PEND reads 0); the test register reads 0 and
+  ignores writes; with the system enable register's DVMA bit clear a
+  request waits (not granted). DVMA to an invalid page or one that isn't
+  memory is an error to the device (ERR_PEND, the LANCE's MERR) with the
+  asynchronous error registers left alone (the PM says the SS1's only
+  DVMA bus errors are parity errors and documents nothing else);
+  protection isn't checked; the referenced and modified bits are set.
+
+## The SCSI controller: NCR 53C90 (Sun's "ESP") [N90; N90A; S4; PM 4.2.2.1.2]
+
+- The SS1's is the 53C90 (S4: "Configuration 2 (ESP-2 only)" at 0x2C;
+  the 53C90A has it, the 53C90 not: NetBSD calls a chip whose
+  configuration 2 doesn't read back an ESP100 [NBD]). CLK 25 MHz: the
+  PROM's `/sbus/esp` clock-frequency 0x17D7840 [P29], and the clock
+  conversion factor 5 it writes (20.01-25 MHz) [N90 p. 34].
+- Registers (A3-A0) [N90 p. 29]: 0-1 the transfer counter (read) and
+  count (write; 0 means 65536; any DMA command loads it into the
+  counter), 2 the 16-byte FIFO (empty, it reads its bottom element;
+  writing a 17th byte overwrites the top: gross error), 3 the two-deep
+  command register (Reset Chip and Reset SCSI Bus at once, the others
+  wait for the one before; a third written overwrites the top: gross
+  error; reads the last executed), 4 status (read: 6 gross error, 5
+  parity, 4 count zero, 3 transfer complete, 2-0 the bus's MSG, C/D, I/O
+  live; bit 7 "reserved by NCR in the 53C90" [N90A]) and the destination
+  ID (write), 5 the interrupt register (read: 7 SCSI reset, 6 illegal
+  command, 5 disconnect, 4 bus service, 3 function complete, 2
+  reselected, 1 selected with ATN, 0 selected; a read while INT/ is
+  asserted clears it, the status's latched bits and the sequence step,
+  and lets a second interrupt waiting behind it in) and the
+  select/reselect timeout (write), 6 the sequence step (3 bits) and the
+  synchronous period, 7 the FIFO flags (5 bits) and the synchronous
+  offset, 8 configuration (7 slow cable, 6 SCSI reset interrupt off, 5
+  parity test, 4 parity, 3 chip test, 2-0 the bus ID), 9 the clock
+  conversion factor (write), A the test register (write, in test mode).
+- Timing [N90 p. 35]: bus free 1200 ns, arbitration 2200 ns, a reset
+  hold of 25 us (Reset SCSI Bus asserts RSTO for 130 x CCF clocks), the
+  selection abort delay 200 us, the select/reselect timeout in units of
+  8192 x CCF clocks (0x93 at CCF 5 and 24 MHz: 250 ms, the sheet's
+  example; at the SS1's 25 MHz, 241 ms).
+- Reset [N90 p. 37]: the hard reset (the RESET pin, Reset Chip) sets the
+  clock factor to 2, clears the configuration but its bus ID, empties the
+  FIFO, period 5, offset 0, releases RSTO and INT/, clears the interrupt
+  and status registers; the soft reset (a SCSI bus reset) and the
+  disconnect reset a subset. Reset Chip stays in the command register,
+  the chip locked in reset, until the next command, which must be a NOP
+  [N90 p. 44]. A SCSI bus reset (RSTI, the bus's RST, which RSTO drives)
+  disconnects the chip and interrupts unless configuration bit 6; still
+  active when the interrupt is read, it interrupts again [N90 p. 38].
+- Commands [N90 pp. 30, 39-44]: miscellaneous (NOP, Flush FIFO, Reset
+  Chip, Reset SCSI Bus), disconnected (Reselect, Select without ATN,
+  Select with ATN, Select with ATN and Stop, Enable and Disable
+  Selection/Reselection), target, initiator; a command for another mode
+  or a code the chip hasn't is an illegal command interrupt. A selection
+  timeout: interrupt 0x20 (disconnect), sequence step 0, the command
+  register cleared [N90 p. 46].
+- Emulated (2026-12-05, `ncr53c90.c`): the registers, the FIFO, the
+  command register's stacking and gross errors, the resets, the SCSI bus
+  reset, stacked interrupts, the commands above with no other device on
+  the bus: a selection or reselection times out after arbitration, the
+  timeout and the abort delay; a target or initiator command is illegal
+  (the chip never connects); nobody selects it. Choices: the reserved
+  read addresses (9-F) and bits read 0; the command after a Reset Chip
+  that isn't a NOP runs too; a timeout of 0 times out at once; a clock
+  factor of 0 counts as 8. Not emulated: data phases and the DMA port
+  (no command reaches one without a target), parity, the test register's
+  forced modes, RESETO (not wired on the SS1, assumed).
+- The PROM 2.9's sequence [P29] (traced 2026-12-05): the DMA's CSR read
+  (0x80000080), RESET cleared; ESP Reset Chip, NOP, timeout 0x93, offset
+  0, clock factor 5, configuration 7 (bus ID 7), the interrupt register
+  read (0); Reset SCSI Bus, the interrupt read (0x80), 1 ms later again
+  (0: RST long gone); then "sd st le". After the banner, a boot: the
+  DMA's FLUSH, the ESP's count 6, the DMA's address 0xFFEDC000 and byte
+  count 6 (EN_CNT clear), CSR 0x80040200 (EN_DMA; bit 18 reads back 0),
+  destination 3, Select without ATN with DMA (C1); it polls the CSR's
+  INT_PEND, reads the interrupt register (0x20) and status (0) 241 ms
+  later; the same for target 1 after the memory test; then the network.
+  The PROM polls the DMA's INT_PEND, never the ESP's status bit 7.
+
+## The Ethernet controller: AMD Am7990 LANCE [LANCE; S4 4.0; PM 4.2.2.1.3]
+
+- RAP (2 bits, cleared by RESET) selects the CSR the RDP reaches; CSR1-3
+  only while STOP (else writes ignored, reads "undefined": the stored
+  value here). CSR0 [LANCE 1.9.2]: 15 ERR (BABL, CERR, MISS or MERR), 14
+  BABL, 13 CERR (no heartbeat within 2 us after a transmission), 12 MISS,
+  11 MERR (no READY within 25.6 us), 10 RINT, 9 TINT, 8 IDON (these
+  write-1-to-clear), 7 INTR (BABL, MISS, MERR, RINT, TINT or IDON; INTR
+  with INEA drives the pin), 6 INEA (not while STOP), 5 RXON, 4 TXON, 3
+  TDMD, 2 STOP (as RESET: CSR0 to STOP, CSR3 cleared; overrides INIT and
+  STRT), 1 STRT, 0 INIT. CSR1-2: the initialization block's 24-bit
+  address (bit 0 zero); CSR3: BSWP, ACON, BCON.
+- The initialization block (12 words) [LANCE 1.9.3]: the mode (15 PROM, 6
+  INTL, 5 DRTY, 4 COLL, 3 DTCR, 2 LOOP, 1 DTX, 0 DRX), PADR (bits 7:0 the
+  first byte on the wire), LADRF (64 bits: a multicast address's CRC's
+  top 6 bits pick one), the receive and transmit rings (base, quadword
+  aligned; length 2^n entries). Descriptors are 4 words: the buffer's low
+  address, OWN/ERR/status/STP/ENP and the high address, the byte count
+  (12-bit two's complement), the message count or TMD3's BUFF, UFLO,
+  LCOL, LCAR, RTRY, TDR [LANCE 1.9.4]. The block and the descriptors are
+  never swapped; frames' bytes swap in pairs unless BSWP. On the SS1 the
+  S4-DMA puts the byte at an even address on DAL15:8: the PROM's block
+  holds 08:00:20:C0:FF:EE (the ID PROM's address) with each pair swapped,
+  and with BSWP its frames read in memory order.
+- The rings [LANCE 1.8]: the transmit ring polled every 1.6 ms (TDMD at
+  once) for OWN and STP; OWN without STP handed back with TINT (4.5.2);
+  chaining while ENP is clear with one lookahead (BUFF and UFLO, the
+  transmitter off, when the next isn't owned); status in TMD3 on an error
+  then TMD1 (OWN cleared), TINT. The receive ring likewise, MISS when a
+  frame finds no buffer. Wire time: 10 Mbit/s, the preamble and sync (8
+  bytes), the frame, its CRC (unless DTCR), a 9.6 us gap. RENA low
+  throughout a transmission sets LCAR (the frame still goes out whole,
+  no retry) [LANCE 1.8.8]. Internal loopback (LOOP, INTL) receives the
+  frame (and the CRC generated unless DTCR, written to memory with it);
+  LCAR "is not valid" there.
+- Emulated (2026-12-05, `am7990.c`) with no network attached (no
+  transceiver on the AUI port): a transmission ends with LCAR in TMD3,
+  ERR in TMD1 and CERR in CSR0; nothing is received but internal
+  loopback's frames, through the address filter (PROM, PADR, broadcast,
+  LADRF). Choices: a DMA word 600 ns (the manual's minimum), the block's
+  12 words one each; the receive ring isn't polled while nothing comes.
+  Not emulated: collisions (COLL, DRTY, RTRY, TDR), BABL, the silo's
+  timing, external loopback's return.
+- The PROM 2.9's use [P29] (traced 2026-12-05): STOP, CSR2 0xEE, CSR1 0,
+  CSR3 7, INIT, IDON cleared, STRT, TDMD: a self-test in internal
+  loopback (mode 0x0044: a 32-byte frame to itself, back as 36 bytes with
+  the CRC; no complaint); then STOP and INIT again in mode 0, a broadcast
+  RARP request (64 bytes, ethertype 0x8035) with TDMD; CSR0 0xA2B3 (ERR,
+  CERR, TINT): "Lost Carrier  (transceiver cable problem?)" and "ARP/RARP
+  send failed.  Check Ethernet cable and transceiver.", then again at
+  longer intervals, as a real SS1 without a cable.
 
 ## Firmware
 
@@ -212,3 +386,11 @@ The IFLUSH pin's wiring; the SS1+'s SCSI chip; the ID PROM's date
 encoding; the MMU's contents at power-up; OpenBoot 1.x's console fallback;
 whether the handbook's SIMM banks are the PM's sets in address order;
 the SBus ID word's 0xFE top byte against the B.0 FCode magic.
+
+Slot 0 (2026-12-05): what the 53C90 returns at its reserved addresses
+and bit 7 of its status; whether a DMA selection fetches its bytes
+before the target answers (taken as not); what the S4-DMA's test
+register holds; what DVMA does with an invalid page or a read-only one;
+whether the S4-DMA decodes PA24 (taken as not: the slot's halves alike);
+a 32-bit access to the LANCE's halfword ports (taken as RDP in the high
+half, RAP in the low).

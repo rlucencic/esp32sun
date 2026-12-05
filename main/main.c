@@ -161,9 +161,15 @@ static void type_text(const char *text)
     pthread_mutex_unlock(&s_type_mutex);
 }
 
+static int s_break;                     /* the console's B: 2 asked, 1 held for a frame */
+
 static void type_drain(void)
 {
     pthread_mutex_lock(&s_type_mutex);
+    if (s_break) {                      /* a break on ttya: held one frame (~15 ms), the PROM's abort */
+        sun4c_serial_break(s_mach, SUN4C_TTYA, s_break == 2);
+        s_break--;
+    }
     while (s_type_tail != s_type_head &&
            sun4c_serial_input(s_mach, SUN4C_TTYA, (uint8_t)s_type_buf[s_type_tail % sizeof(s_type_buf)])) {
         s_type_tail++;
@@ -377,9 +383,16 @@ static void console_info(char *buf, size_t len)
 
 /*   T <text>   typed into ttya (\n Return)
  *   Y          what ttya printed last (up to 4 KB)
+ *   B          a break on ttya: the console's abort (Stop-A), to the PROM's monitor
  */
 static bool console_command(const char *line)
 {
+    if (!strcmp(line, "B")) {
+        pthread_mutex_lock(&s_type_mutex);
+        s_break = 2;
+        pthread_mutex_unlock(&s_type_mutex);
+        return true;
+    }
     if (line[0] == 'T') {
         static char text[256];
         const char *p = line + 1;

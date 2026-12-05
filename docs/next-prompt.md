@@ -19,7 +19,9 @@ projects are git repos on `main`, public on GitHub under rlucencic.
 6. The shared runtimes: `../esp32emu/CLAUDE.md` (board) and
    `../sdlemu/CLAUDE.md` (desktop).
 
-The documents' text extracts are in `~/Development/sun-dl/2026-12-04/docs/`.
+The documents' text extracts are in `~/Development/sun-dl/2026-12-04/docs/`;
+the NCR 53C90 and AMD Am7990 data sheets (PDFs and `pdftotext -layout`
+text) and NetBSD's esp/le/DMA drivers in `~/Development/sun-dl/2026-12-05/`.
 The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 `~/Development/sun-dl/2026-12-04/` (not in git, never to be committed).
 
@@ -34,20 +36,30 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
   - two Z8530 SCCs (ttya, ttyb, keyboard, mouse lines);
   - the MK48T02 NVRAM and clock (a new NVRAM gets an ID PROM);
   - the auxiliary register;
-  - translation caches.
+  - translation caches;
+  - the 82072 floppy controller (`i82072.c`, no diskette images yet);
+  - SBus slot 0 (2026-12-05): Sun's S4-DMA (`s4dma.c`: the ID word, the
+    SCSI DMA channel), the NCR 53C90 ESP (`ncr53c90.c`, no SCSI targets:
+    selections time out) and the AMD Am7990 LANCE (`am7990.c`, no
+    network: every frame gets LCAR; internal loopback works).
 - **The PROM:** prints on ttya, sets its NVRAM defaults, passes its
-  floppy probe (the 82072, `i82072.c`, since 2026-12-05), then prints
-  "Probing /sbus@1,f8000000 at 0,0  dma  esp" and stops at the on-board
-  DMA engine (0xF8400000), which isn't emulated: "Data Access Exception"
-  and the restricted monitor `>`. Typing `n` gives `ok`.
+  floppy and SBus probes ("dma esp sd st le"), prints its banner
+  ("SPARCstation 1, No Keyboard / ROM Rev. 2.9, 16 MB memory installed
+  ..."), selects SCSI targets 3 and 1 (timeouts), tests the memory and
+  the LANCE (internal loopback) and boots from the network: "Lost
+  Carrier (transceiver cable problem?) / ARP/RARP send failed", retried
+  for ever. A break on ttya (the host runner's `\B` in `SUN_TYPE`, the
+  board console's `B`) gives the monitor `>`; `n` gives `ok`.
+  `docs/hardware.md` has each chip, its sources and what the PROM asks of
+  it; `TODO.md` the exact ttya output.
 - **Speed:** about 8-9% of a real SS1 on the Tab5. On the PC about 20% of
   a core.
 
 ## Tests (run them after every change; all must pass)
 
 - `make -C components/sun4c/test test`: the chips' tests and the machine's
-  test PROMs (126 checks; see `test/prom.h` for how a test PROM is
-  written).
+  test PROMs (234 checks: 134 and 100; see `test/prom.h` for how a test
+  PROM is written).
 - `make -C components/sparc/test test PYTHON=<python with unicorn>`:
   - 2012 program checks;
   - a disassembler round trip through LLVM;
@@ -57,9 +69,11 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
   LLVM 18 is at `/usr/lib/llvm-18/bin`.
 - The real PROM on the host:
   - build with `make -C components/sun4c/host`;
-  - run `SUN_RING=0 SUN_TYPE='4500:n;9000:.version\r' build/sun_host ~/Development/sun-dl/2026-12-04/rom/SS1V29.ROM 11000`;
-  - ttya goes to stdout. The PROM's command mode takes about 4.5 s to
-    come up after `n`.
+  - run `SUN_RING=0 SUN_TYPE='12500:\B;13000:n;21000:\r;22000:.version\r' build/sun_host ~/Development/sun-dl/2026-12-04/rom/SS1V29.ROM 25000`
+    (the banner at ~9 s, the network boot after it; the break, `n`, a
+    blank line: the first line after `n` is lost);
+  - ttya goes to stdout; `SUN_IO=F8000000-F8FFFFFF` logs what the PROM
+    asks of slot 0.
   - The instruction count for a fixed run is deterministic: compare it
     before and after a change that shouldn't change behaviour.
 - **sdlsun:**
@@ -70,20 +84,28 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
 
 ## The next tasks, in order
 
-1. **SBus slot 0: the DMA engine, the ESP 53C90 and the LANCE** as the
-   PROM probes them (`SUN_IO=F8000000-F8FFFFFF` shows what it asks).
-   - Addresses: slot 0 at type-1 0xF8000000; DMA registers at +0x400000
-     (CSR, address, count, diagnostic: `docs/hardware.md`, NetBSD's
-     `lsi64854reg.h` in `~/Development/sun-dl/2026-12-04/docs/nbsd/`), the
-     ESP at +0x800000 (byte registers every 4), the LANCE at +0xC00000.
-     SCSI/DMA on level 3, Ethernet on level 5.
-   - Find the NCR 53C90 and AMD Am7990 data sheets (bitsavers) and add
-     them to `docs/hardware.md` with their sources.
-   - Goal: the probe passes and the PROM reaches its banner on ttya. Then
-     SCSI disks (raw images) through the ESP and DMA, and `boot`.
-   - The floppy controller's disk side (images, index pulses, sector
-     transfers) is still to do; the PROM with no diskette doesn't need it.
-2. **Speed on the Tab5.** Profile with
+1. **Check SBus slot 0 on the Tab5** (built without warnings, not flashed
+   on 2026-12-05): the banner on ttya, the network boot's "Lost Carrier"
+   lines, the console's `B` then `T n` for `ok`. Say before flashing that
+   it restarts the board (and that the screen stays black).
+2. **SCSI disks (phase 5)**: SCSI targets on the 53C90's bus.
+   - What's missing in `ncr53c90.c`: a target answering the selection
+     (the sequence steps of the select commands' tables, N90 pp. 45-46),
+     the initiator commands (Transfer Information, Initiator Command
+     Complete, Message Accepted, Transfer Pad, Set ATN), the information
+     phases (command, data, status, message), the transfer counter, the
+     DMA port (DREQ to the S4-DMA's `s4dma_to_memory()` and
+     `s4dma_from_memory()`, its `device_ready` callback when it stalls),
+     disconnect. Read N90 (and N90A for detail) before writing.
+   - A SCSI disk (raw images; the CCS command set the PROM and SunOS use:
+     TEST UNIT READY, INQUIRY, REQUEST SENSE, READ CAPACITY, READ/WRITE
+     (6 and 10), MODE SENSE, START STOP) and a CD-ROM (SunOS 4.1.4's
+     image: 512-byte blocks as Sun's drives were set). The PROM's boot
+     already selects targets 3 and 1: target 3 is `sd0`.
+   - The runtime's disk support is `disks_config_t` (see the SDL glue's
+     `disks` with 0 drives now).
+   - Then `boot disk`, `boot cdrom`, installing SunOS.
+3. **Speed on the Tab5.** Profile with
    `../esp32emu/tools/emu_console.py PORT profile build-tab5/esp32sun.elf`.
    - The CPU is about 60% of core 1 (`sparc_step`, `bus_fetch`), the
      PROM's SCC polling about 30%.
@@ -94,13 +116,9 @@ The boot PROM 2.9 and SunOS 4.1.4 and 4.0.3C images are in
      every 5 s).
    - esp32ami's translating core (its `components/amiga/jit*.c`, TODO 19)
      is the model for a later SPARC-to-RISC-V translator.
-3. **Phase 5: SCSI and SunOS.**
-   - The DMA engine and the ESP 53C90 at SBus slot 0 (0xF8400000 and
-     0xF8800000), level 3.
-   - Disk images (raw) and a CD-ROM (SunOS 4.1.4's CD image).
-   - `boot`, then installing SunOS.
-   - The runtime's disk support is `disks_config_t` (see the SDL glue's
-     `disks` with 0 drives now).
+4. **Floppy images on the 82072** (READ ID, READ/WRITE DATA, FORMAT with a
+   diskette: index pulses, sectors through the FIFO in non-DMA mode, the
+   terminal count): SunOS 4.0.3C's floppies.
 
 ## Rules the user expects
 

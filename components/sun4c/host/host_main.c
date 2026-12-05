@@ -25,6 +25,8 @@
  *   SUN_UNTIL=<text>   the run ends when ttya prints it (after the script's lines)
  *   SUN_NVRAM=<file>   the NVRAM kept in a file (read if there, written at the end); else a
  *                      new one each run (the PROM then sets its defaults and the clock to 1968)
+ *   SUN_FREEMEM        SunOS's free memory every 5 s (the kernel's freemem and physmem, their
+ *                      addresses from /vmunix on SUN_SD0's root partition: sunos.h)
  *   SUN_SCREEN         a VT100 terminal on ttya (esp32emu's term), its screen printed
  *                      at the end (curses programs: suninstall)
  *
@@ -38,6 +40,7 @@
 #include <unistd.h>
 #include "sun4c.h"
 #include "term.h"
+#include "sunos.h"
 
 static sun4c_t s_m;
 static uint8_t *s_ram;
@@ -49,6 +52,7 @@ static long s_trace_from, s_trace_n;
 static uint32_t s_stop_pc;
 static bool s_stop_set, s_stopped, s_stop_error;
 static uint64_t s_count;
+#define NEVER_LOG UINT64_MAX
 
 #define RING_MAX 4096
 static struct { uint32_t pc, insn; } s_ring[RING_MAX];
@@ -426,6 +430,19 @@ int main(int argc, char **argv)
     bool screen = getenv("SUN_SCREEN") != NULL;
     uint64_t script_at = 0;                 /* when the matched line's text goes in (0: not matched yet) */
 
+    sunos_kernel_t kern = { 0 };
+    uint64_t freemem_next = NEVER_LOG;
+    if (getenv("SUN_FREEMEM") && s_fd[3] >= 0) {
+        const sunos_disk_t disk = { .read = image_read, .ctx = &s_fd[3] };
+        if (sunos_kernel(&disk, &kern)) {
+            fprintf(stderr, "kernel: _freemem at %08X, _physmem at %08X\n", (unsigned)kern.freemem,
+                    (unsigned)kern.physmem);
+            freemem_next = 0;
+        } else {
+            fprintf(stderr, "kernel: no /vmunix symbols on sd0\n");
+        }
+    }
+
     uint64_t end = (uint64_t)(ms * 1000.0 * s_m.clk_us);
     s_m.hold_error = s_stop_error;
     while (sparc_clk(&s_m.cpu) < end && !s_stopped && !s_m.cpu.error_mode) {
@@ -459,7 +476,18 @@ int main(int argc, char **argv)
                     until);
             break;
         }
+        if (sparc_clk(&s_m.cpu) >= freemem_next) {
+            uint32_t free_kb, total_kb;
+            if (sunos_memory(&s_m, &kern, &free_kb, &total_kb)) {
+                fprintf(stderr, "[%10.3f ms] SunOS: %u KB of %u KB free\n",
+                        (double)sparc_clk(&s_m.cpu) / s_m.clk_us / 1000.0, (unsigned)free_kb, (unsigned)total_kb);
+            }
+            freemem_next = sparc_clk(&s_m.cpu) + 5000000ull * s_m.clk_us;
+        }
         uint64_t to = end;
+        if (freemem_next < to) {
+            to = freemem_next;
+        }
         if (s_script_n || until) {          /* (looked at every 20 ms) */
             uint64_t step = sparc_clk(&s_m.cpu) + 20000ull * s_m.clk_us;
             to = step < to ? step : to;

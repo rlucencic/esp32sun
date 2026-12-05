@@ -17,7 +17,9 @@
  * CD-ROM) answer its selections; the selection sequences with their
  * sequence steps, Transfer Information in every information phase,
  * Initiator Command Complete Steps, Message Accepted (then the target's
- * next phase or the disconnect), Transfer Pad, Set ATN; bytes through the
+ * next phase or the disconnect), Transfer Pad, Set ATN (the line held to
+ * the target, scsi_attention(): it stays in MESSAGE OUT for more messages
+ * until the last byte drops it); bytes through the
  * FIFO or the DMA port (the machine's DMA controller takes or gives them,
  * or the transfer waits for ncr53c90_dma_ready()). Asynchronous transfers
  * at the sheet's rate (3 MB/s); a target's own time for a command (seek,

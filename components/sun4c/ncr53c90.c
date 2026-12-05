@@ -237,6 +237,16 @@ static scsi_target_t *connected(const ncr53c90_t *c)
     return c->conn >= 0 ? c->targets[c->conn] : NULL;
 }
 
+/* The ATN line, as the connected target sees it (MESSAGE OUT while held) */
+static void set_atn(ncr53c90_t *c, bool on)
+{
+    c->atn = on;
+    scsi_target_t *t = connected(c);
+    if (t) {
+        scsi_attention(t, on);
+    }
+}
+
 /* The phase lines (MSG, C/D, I/O) of a target's phase */
 static uint8_t phase_lines(scsi_phase_t p)
 {
@@ -355,7 +365,7 @@ static void select_answer(ncr53c90_t *c)
     }
     c->conn = id;
     c->initiator = true;
-    c->atn = with_atn;
+    set_atn(c, with_atn);
     c->ack = false;
     c->cdb_n = 0;
     c->lines = phase_lines(t->phase);
@@ -407,7 +417,7 @@ static void run_select(ncr53c90_t *c, scsi_target_t *t)
         }
         bool stop = (c->cmd & 0x7F) == 0x43;
         if (!stop) {
-            c->atn = false;                     /* dropped before the message byte's ACK */
+            set_atn(c, false);                  /* dropped before the message byte's ACK */
         }
         scsi_message_out(t, b);
         c->bus_time += nanoseconds(c, BYTE_NS);
@@ -583,7 +593,7 @@ static void run_transfer(ncr53c90_t *c, scsi_target_t *t)
                 counted(c, 1);
             }
             if (pad ? c->counter == 0 : out_last(c)) {
-                c->atn = false;                 /* dropped before the last byte's ACK */
+                set_atn(c, false);              /* dropped before the last byte's ACK */
             }
             scsi_message_out(t, b);
             c->bus_time += nanoseconds(c, BYTE_NS);
@@ -790,7 +800,7 @@ static void start(ncr53c90_t *c, uint8_t v)
             illegal(c);
             return;
         }
-        c->atn = true;
+        set_atn(c, true);
         break;
     default:
         /* A target command (the chip is never selected), a disconnected

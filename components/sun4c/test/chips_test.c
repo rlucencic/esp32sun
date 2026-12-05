@@ -24,6 +24,7 @@
 #include "am7990.h"
 #include "am79c30.h"
 #include "diskcache.h"
+#include "sunos.h"
 #include "i82072.h"
 #include "mk48t02.h"
 #include "ncr53c90.h"
@@ -1059,7 +1060,21 @@ static void esp_target_tests(void)
     memcpy(s_host, (const uint8_t[]){ 0xC0 }, 1);
     dma_cmd(&c, 0xC3, 1, 0);
     i = wait_int(&c);
-    check(i == 0x18 && s_seq == 1 && c.atn, "Select with ATN and Stop: step 1, ATN still on");
+    check(i == 0x18 && s_seq == 1 && c.atn && (s_st & 7) == 6,
+          "Select with ATN and Stop: step 1, ATN still on, the target in message out");
+    /* an SDTR (5 bytes) from the FIFO: ATN dropped before the last; the target rejects it */
+    for (int k = 0; k < 5; k++) {
+        ew(&c, 2, (const uint8_t[]){ 0x01, 0x03, 0x01, 0x32, 0x0F }[k]);
+    }
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 7 && !c.atn && !t.atn, "the message sent, ATN dropped: the target's message in");
+    ew(&c, 3, 0x10);
+    i = wait_int(&c);
+    check(i == 0x08 && er(&c, 2) == 0x07, "MESSAGE REJECT, ACK held");
+    ew(&c, 3, 0x12);
+    i = wait_int(&c);
+    check(i == 0x10 && (s_st & 7) == 2, "Message Accepted: the command phase");
     /* the CDB by non-DMA Transfer Information: READ(6) of one block, a byte per command in data in */
     for (int k = 0; k < 6; k++) {
         ew(&c, 2, (const uint8_t[]){ 0x08, 0, 0, 1, 1, 0 }[k]);
@@ -1209,6 +1224,126 @@ static void diskcache_tests(void)
     check(!io.read(io.ctx, 199995, b, 10), "past the image's end: an error");
     io.write(io.ctx, 199996, b, 8);
     check(diskcache_flush(&c) && c.size == 200004 && !diskcache_dirty(&c), "a write past the end grows the image");
+}
+
+/* ---- SunOS's kernel symbols from a disk (sunos.h) ---- */
+
+static uint8_t s_ufs[600 * 1024];               /* a Sun label, partition a at cylinder 1 (32 KB) with a UFS */
+
+static bool ufs_img_read(void *ctx, uint64_t off, void *buf, uint32_t n)
+{
+    (void)ctx;
+    if (off + n > sizeof(s_ufs)) {
+        return false;
+    }
+    memcpy(buf, s_ufs + off, n);
+    return true;
+}
+
+static void put32be(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+/* The file's byte at `off`: direct blocks at fragments 72 + 8 i, then the
+ * indirect block's (at 168) at 176 + 8 k; 1 KB fragments, 8 KB blocks
+ */
+static uint8_t *ufs_file_byte(uint32_t off)
+{
+    uint32_t lbn = off / 8192, frag = lbn < 12 ? 72 + 8 * lbn : 176 + 8 * (lbn - 12);
+    return s_ufs + 32768 + frag * 1024 + off % 8192;
+}
+
+static void sunos_tests(void)
+{
+    const uint32_t base = 32768;
+    memset(s_ufs, 0, sizeof(s_ufs));
+    s_ufs[436 + 1] = 1;                         /* nhead 1, nsect 64: 32 KB a cylinder */
+    s_ufs[438 + 1] = 64;
+    put32be(s_ufs + 444, 1);                    /* a: cylinder 1 */
+    put32be(s_ufs + 448, 1000);
+    s_ufs[508] = 0xDA;
+    s_ufs[509] = 0xBE;
+    uint8_t *sb = s_ufs + base + 8192;
+    put32be(sb + 16, 32);                       /* iblkno */
+    put32be(sb + 28, 0xFFFFFFFF);               /* cgmask */
+    put32be(sb + 48, 8192);
+    put32be(sb + 52, 1024);
+    put32be(sb + 56, 8);
+    put32be(sb + 116, 2048);
+    put32be(sb + 120, 64);
+    put32be(sb + 184, 128);
+    put32be(sb + 188, 4096);
+    put32be(sb + 1372, 0x011954);
+    uint8_t *ino = s_ufs + base + 32 * 1024;
+    put32be(ino + 2 * 128 + 12, 512);           /* the root directory: 512 bytes at fragment 64 */
+    put32be(ino + 2 * 128 + 40, 64);
+    uint8_t *dir = s_ufs + base + 64 * 1024;
+    put32be(dir, 2);                            /* "." */
+    dir[5] = 12;
+    dir[7] = 1;
+    dir[8] = '.';
+    put32be(dir + 12, 9);                       /* "vmunix.old": a name that begins the same */
+    dir[17] = 20;
+    dir[19] = 10;
+    memcpy(dir + 20, "vmunix.old", 10);
+    put32be(dir + 32, 5);                       /* "vmunix" */
+    dir[36] = (512 - 32) >> 8;
+    dir[37] = (512 - 32) & 0xFF;
+    dir[39] = 6;
+    memcpy(dir + 40, "vmunix", 6);
+    /* the a.out: OMAGIC, 100000 bytes of text, then 4 nlists and the strings */
+    const uint32_t text = 100000, symoff = 32 + text, nsyms = 4;
+    const char strings[] = "____" "_foo\0_freemem\0_physmem";     /* (the size word, then the names) */
+    const uint32_t stroff = symoff + 12 * nsyms, strsize = sizeof(strings);
+    uint32_t fsize = stroff + strsize;
+    uint8_t hdr[32] = { 0 };
+    put32be(hdr, 0x00030107);
+    put32be(hdr + 4, text);
+    put32be(hdr + 16, 12 * nsyms);
+    for (uint32_t i = 0; i < 32; i++) {
+        *ufs_file_byte(i) = hdr[i];
+    }
+    const uint32_t sx_free = 4 + 5, sx_phys = 4 + 5 + 9;
+    const uint32_t syms[4][3] = {               /* {strx, type, value}: a stab of _freemem first */
+        { sx_free, 0x24, 0xDEAD }, { sx_phys, 0x07, 0xF817CAA4 }, { 4, 0x05, 0xF8001000 }, { sx_free, 0x09, 0xF818CA88 },
+    };
+    for (uint32_t k = 0; k < nsyms; k++) {
+        uint8_t e[12] = { 0 };
+        put32be(e, syms[k][0]);
+        e[4] = (uint8_t)syms[k][1];
+        put32be(e + 8, syms[k][2]);
+        for (int i = 0; i < 12; i++) {
+            *ufs_file_byte(symoff + 12 * k + (uint32_t)i) = e[i];
+        }
+    }
+    uint8_t sz[4];
+    put32be(sz, strsize);
+    for (uint32_t i = 0; i < strsize; i++) {
+        *ufs_file_byte(stroff + i) = i < 4 ? sz[i] : (uint8_t)strings[i];
+    }
+    uint8_t *vm = ino + 5 * 128;
+    put32be(vm + 12, fsize);
+    for (int i = 0; i < 12; i++) {
+        put32be(vm + 40 + 4 * i, 72 + 8 * (uint32_t)i);
+    }
+    put32be(vm + 88, 168);                      /* the indirect block: the 13th block on */
+    for (uint32_t k = 0; k < 4; k++) {
+        put32be(s_ufs + base + 168 * 1024 + 4 * k, 176 + 8 * k);
+    }
+    const sunos_disk_t disk = { .read = ufs_img_read };
+    sunos_kernel_t k;
+    check(sunos_kernel(&disk, &k) && k.known && k.freemem == 0xF818CA88 && k.physmem == 0xF817CAA4,
+          "SunOS: /vmunix found through the label, the root directory and an indirect block; the symbols (not the stab)");
+    static const char *const other[] = { "_foo" };
+    uint32_t v;
+    check(sunos_symbols(&disk, "/vmunix", other, &v, 1) && v == 0xF8001000, "another symbol, a path with a slash");
+    check(!sunos_symbols(&disk, "vmunix.new", other, &v, 1), "no such file: false");
+    sb[1374] = 0;
+    check(!sunos_kernel(&disk, &k) && !k.known, "no UFS: false");
 }
 
 /* ---- LANCE ---- */
@@ -1423,6 +1558,7 @@ int main(void)
     esp_target_tests();
     audio_tests();
     diskcache_tests();
+    sunos_tests();
     lance_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;

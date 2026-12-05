@@ -333,6 +333,16 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   512-byte blocks. SunOS 4.1.4's esp driver: Select with ATN (IDENTIFY),
   ICCS, Message Accepted; its sd driver reads the label ("sd0: <SUN0424
   cyl 1151 alt 2 hd 9 sec 80>").
+- ATN to the targets (2026-12-05, esp32emu's `scsi_attention()`): held
+  from a selection with ATN (till its message byte; with Stop, on) and
+  Set ATN, dropped before the last message out byte: the target stays in
+  MESSAGE OUT between, so an SDTR after Select with ATN and Stop reaches
+  it (MESSAGE REJECT back: asynchronous).
+- SunOS 4.1.4's memory [S414]: `_freemem` (pages free) and `_physmem`
+  (4002 pages of 4 KB with 16 MB: the PROM keeps the rest) in the kernel's
+  data, their addresses in /vmunix's a.out symbol table (OMAGIC/ZMAGIC
+  rules); vmstat's fre column is freemem's KB (averaged over its
+  interval).
 - The PROM 2.9's sequence [P29] (traced 2026-12-05): the DMA's CSR read
   (0x80000080), RESET cleared; ESP Reset Chip, NOP, timeout 0x93, offset
   0, clock factor 5, configuration 7 (bus ID 7), the interrupt register

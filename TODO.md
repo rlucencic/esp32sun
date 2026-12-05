@@ -33,11 +33,6 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    documents here. Then its "Synchronous Error Reg Test" prints "bad serr
    reg" for 0-FF (it writes the bus error registers, which we keep read
    only). Its audio test passes since the Am79C30A (2026-12-05).
-7. SCSI's message phases (when a driver needs them): a target goes to
-   MESSAGE OUT when the initiator holds ATN (SCSI-2 6.2.1), which
-   esp32emu's targets don't model (after IDENTIFY they go to COMMAND even
-   with ATN held: Select with ATN and Stop then an SDTR wouldn't reach
-   them). SunOS 4.1.4 and the PROM don't ask for it.
 
 ## Storage (2026-12-05): SCSI, the floppy, SunOS 4.1.4 installed
 
@@ -59,7 +54,18 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
   `docs/sunos-install.md`): it boots to `ss1 login:` on the host runner
   and in sdlsun headless. The image (not in git):
   `~/Development/sun-dl/2026-12-05/install/sunos414-sun0424.img`.
-- chips_test 205 (71 new over the day's work; each part shown to catch a
+- The web page (2026-12-05, after the Tab5 booted the image): each disk's
+  free space (esp32emu's `diskspace_sun_disk()`: the label's UFS
+  partitions, b and c left out, as df counts them; counted at insert and
+  after the window's writes reach the image; the floppy's too, the CD's
+  not) and "Free RAM" while SunOS runs (`sunos.h`: `_freemem` and
+  `_physmem` from /vmunix's symbols on the boot disk, read through the
+  MMU each second): 7580 KB of 16008 KB where SunOS's `vmstat 5` gave
+  7612 and 7584 in its last intervals (the host runner's `SUN_FREEMEM`);
+  sdlsun's status: 289496064 bytes free of 366195712 on the installed
+  disk (357613 KB, df's). The 53C90 holds ATN to the targets
+  (`scsi_attention()`: MESSAGE OUT till the last message byte).
+- chips_test 212 (78 new over the day's work; each part shown to catch a
   planted bug).
 
 ## The Tab5 (2026-12-05): SBus, the terminal, the faster CPU

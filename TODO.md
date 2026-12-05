@@ -41,8 +41,8 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    the Linux PC (offscreen): the setup screen, the PROM found and named, the
    message that the machine isn't emulated yet; the same on the Pi 5 (built
    with its GCC 15 through `../sdlemu/tools/pi.sh sdlsun build`, no
-   warnings). Left: a Mac build, a debugger hook (with the CPU), sdlemu's
-   build matrix and smoke test (when the machine shows something).
+   warnings). In sdlemu's build matrix and smoke test since 2026-12-05.
+   Left: a Mac build, a debugger hook (with the CPU).
 
 2. **The CPU** (`components/sparc`). Done 2026-12-04: the MB86901's
    integer unit (SPARC V7: 7 windows, PSR impl 0 ver 0; V8's multiply,

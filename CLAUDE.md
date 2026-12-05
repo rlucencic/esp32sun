@@ -6,7 +6,7 @@ same cores for SDL 3 (Linux, macOS, the Pi 5). The user's order
 (2026-12-04): the SPARC (and MIPS) emulators on the Tab5 first, then SDL;
 faster and later CPUs (SS1+, SS2, sun4m) later. The plan: `docs/plan.md`;
 the hardware with sources: `docs/hardware.md`; **what's next: `TODO.md`**,
-its "Next" list.
+its "Next" list; `docs/next-prompt.md` briefs another agent on it.
 
 The board side (tasks, LCD, touch, SD, WiFi, BLE, setup screen, web page,
 console) is the shared library in `../esp32emu`; its CLAUDE.md has the
@@ -76,7 +76,7 @@ Console commands (`main/main.c`): `T <text>` types into ttya (`\n` Return),
 
 - Expects changes built, flashed and checked on the board, then a short
   report of what was verified and what wasn't.
-- Local commits in logical increments on `main`; a push, and a GitHub repo
-  to push to, only when asked.
+- Commits in logical increments on `main`, pushed to
+  `github.com/rlucencic/esp32sun` (public since 2026-12-05) when the user asks.
 - Keep their private data (WiFi name, IP, SD card contents) out of anything
   meant for publishing.

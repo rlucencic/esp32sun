@@ -318,10 +318,17 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    (above): the bwtwo and the cgthree with our own FCode, the keyboard, the
    mouse, SunView. Left: the Tab5's check (Next 1).
 
-7. **Networking and speed**: the LANCE (TAP, a packet file), profiles on
-   the Pi, a Mac and a Ryzen; a faster interpreter only then. The LANCE
-   answers with no network attached since 2026-12-05 (no collisions,
-   BABL or external loopback's return modelled); a transceiver is next.
+7. **Networking and speed**: profiles on the Pi, a Mac and a Ryzen; a
+   faster interpreter only then. The network: done (2026-12-07, the
+   user's choice of a NAT over a TAP, as for esp32sgi): the LANCE with a
+   transceiver (`wire_send`, `am7990_wire_receive()`; chips_test, eight
+   planted bugs caught) on esp32emu's usernet in sun_host (`SUN_NET`) and
+   sdlsun (the Network row). SunOS 4.1.4 at 192.0.2.15: le0 up at boot,
+   the default route from usernet's RIP, ping 192.0.2.2 in 4-13 ms,
+   nslookup through 192.0.2.3, HTTP 200 from the internet by address,
+   telnet both ways (docs/sunos-install.md). Left: the Tab5 (usernet over
+   lwIP and WiFi); RARP and TFTP for a diskless boot; collisions, BABL
+   not modelled.
 
 ## The order (the user, 2026-12-04)
 

@@ -38,6 +38,11 @@
  *   SUN_MOUSE=<ms>:<dx>,<dy>,<buttons>[;...]   the mouse at those times (x right, y down;
  *                      buttons 1 left, 2 right, 4 middle)
  *   SUN_FBTEXT         the screen's text printed at the end
+ *   SUN_NET=1          the Ethernet on esp32emu's usernet (192.0.2.0/24: the gateway
+ *                      192.0.2.2 is this PC's 127.0.0.1 and the way out, DNS at .3);
+ *                      SUN_NET=<host port>:<guest port>[,...] also forwards this PC's
+ *                      ports (127.0.0.1 only) to SunOS's. The machine then never runs
+ *                      ahead of real time (SunOS's timers against the PC's)
  *
  * ttya's output goes to stdout as it's sent (the traces too).
  */
@@ -46,13 +51,78 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#include "am7990.h"
 #include "sun4c.h"
+#include "usernet.h"
 #include "term.h"
 #include "sunos.h"
 #include "sunkbd.h"
 
 static sun4c_t s_m;
+
+/* ---- The Ethernet on usernet (SUN_NET) ---- */
+
+static usernet_t *s_net;
+
+static void net_send(void *ctx, const uint8_t *frame, int len)
+{
+    (void)ctx;
+    usernet_from_guest(s_net, frame, len);
+}
+
+static void net_log(void *ctx, const char *text)
+{
+    (void)ctx;
+    fprintf(stderr, "%s\n", text);
+}
+
+static double wall_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+/* Between slices: the sockets, then the frames the LANCE has buffers for */
+static void net_run(void)
+{
+    usernet_poll(s_net, (uint32_t)wall_ms());
+    const uint8_t *f;
+    int n;
+    while ((n = usernet_peek(s_net, &f)) > 0 && sun4c_net_receive(&s_m, f, n) != AM7990_WIRE_BUSY) {
+        usernet_pop(s_net);
+    }
+}
+
+static bool net_start(const char *spec)
+{
+    usernet_config_t nc = { .loopback_only = true, .log = net_log };
+    for (const char *p = spec; *p && strchr(p, ':') && nc.nfwd < USERNET_FORWARDS;) {
+        unsigned h, g;
+        if (sscanf(p, "%u:%u", &h, &g) != 2 || !h || h > 65535 || !g || g > 65535) {
+            fprintf(stderr, "SUN_NET: %s: not <host port>:<guest port>[,...]\n", spec);
+            return false;
+        }
+        nc.fwd[nc.nfwd].host_port = (uint16_t)h;
+        nc.fwd[nc.nfwd++].guest_port = (uint16_t)g;
+        p = strchr(p, ',');
+        if (!p) {
+            break;
+        }
+        p++;
+    }
+    s_net = usernet_new(&nc);
+    if (!s_net) {
+        fprintf(stderr, "SUN_NET: no network\n");
+        return false;
+    }
+    for (int i = 0; i < nc.nfwd; i++) {
+        fprintf(stderr, "network: 127.0.0.1:%u -> SunOS's port %u\n", nc.fwd[i].host_port, nc.fwd[i].guest_port);
+    }
+    return true;
+}
 static uint8_t *s_ram;
 static uint8_t s_nvram[2048];
 static uint8_t s_cache_ram[SUN4C_CACHE_RAM_BYTES];
@@ -586,6 +656,12 @@ int main(int argc, char **argv)
         s_fb_ram = calloc(1, sbusfb_ram_bytes(cfg.fb_type));
         cfg.fb_ram = s_fb_ram;
     }
+    if ((e = getenv("SUN_NET")) && *e && strcmp(e, "0")) {
+        if (!net_start(e)) {
+            return 1;
+        }
+        cfg.net_send = net_send;
+    }
     sun4c_init(&s_m, &cfg);
     s_m.cpu.hook = hook;
     if ((e = getenv("SUN_FD")) && *e) {
@@ -638,6 +714,7 @@ int main(int argc, char **argv)
 
     uint64_t end = (uint64_t)(ms * 1000.0 * s_m.clk_us);
     s_m.hold_error = s_stop_error;
+    double wall0 = wall_ms();
     while (sparc_clk(&s_m.cpu) < end && !s_stopped && !s_m.cpu.error_mode) {
         if (s_script_next < s_script_n) {
             script_line_t *l = &s_script[s_script_next];
@@ -685,6 +762,16 @@ int main(int argc, char **argv)
             freemem_next = sparc_clk(&s_m.cpu) + 5000000ull * s_m.clk_us;
         }
         uint64_t to = end;
+        if (s_net) {                                    /* (frames between slices of 10 ms of machine time) */
+            net_run();
+            double ahead = (double)sparc_clk(&s_m.cpu) / (1000.0 * s_m.clk_us) - (wall_ms() - wall0);
+            if (ahead > 1.0) {                          /* (not ahead of real time: a moment's wait) */
+                usleep((useconds_t)((ahead < 10.0 ? ahead : 10.0) * 1000.0));
+                continue;
+            }
+            uint64_t slice = sparc_clk(&s_m.cpu) + 10000ull * s_m.clk_us;
+            to = slice < to ? slice : to;
+        }
         if (freemem_next < to) {
             to = freemem_next;
         }

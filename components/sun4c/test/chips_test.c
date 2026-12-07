@@ -1557,6 +1557,129 @@ static void lance_tests(void)
           (AM7990_MERR | AM7990_ERR | AM7990_INTR), "no READY: MERR, no IDON");
 }
 
+/* ---- The LANCE's transceiver (the host's network) ---- */
+
+static uint8_t s_wire[2048];
+static int s_wire_len, s_wire_n;
+
+static void wire_send(void *ctx, const uint8_t *frame, int len)
+{
+    (void)ctx;
+    memcpy(s_wire, frame, (size_t)len);
+    s_wire_len = len;
+    s_wire_n++;
+}
+
+static uint32_t fcs(const uint8_t *p, int n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) {
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+        }
+    }
+    return ~c;
+}
+
+/* Receive entry e: a 128-byte buffer at buf, the LANCE's */
+static void lance_rx(int e, uint16_t buf)
+{
+    put16(0x200 + 8 * e, buf);
+    put16(0x204 + 8 * e, (uint16_t)-128);
+    put16(0x206 + 8 * e, 0);
+    put16(0x202 + 8 * e, 0x8000);
+}
+
+static void lance_wire_tests(void)
+{
+    am7990_t l;
+    const am7990_config_t cfg = { .time_hz = 20000000, .dma_read = lance_read, .dma_write = lance_write,
+                                  .irq = lance_irq, .wire_send = wire_send };
+    s_lt = 0;
+    am7990_init(&l, &cfg);
+    am7990_reset(&l, s_lt);
+    lance_setup(&l, 0x0000, 4);                         /* (BSWP: a frame's bytes in order) */
+    /* a frame out: onto the wire whole, no loss of carrier */
+    for (int i = 0; i < 60; i++) {
+        s_lmem[0x1000 + i] = (uint8_t)(0xFF - i);
+    }
+    s_wire_n = 0;
+    lance_send(&l, 0, 0x1000, 60);
+    lance_run(&l, s_lt + 20000);
+    check(s_wire_n == 1 && s_wire_len == 60 && !memcmp(s_wire, s_lmem + 0x1000, 60), "wire: the frame sent, its bytes");
+    check(get16(0x302) == 0x0300 && get16(0x306) == 0 && !(csr_get(&l, 0) & AM7990_CERR) && (csr_get(&l, 0) & AM7990_TINT),
+          "wire: no loss of carrier, no CERR, TINT");
+    /* DTCR: the software's CRC in the buffer stays off the wire's frame */
+    lance_setup(&l, 0x0008, 4);
+    s_wire_n = 0;
+    lance_send(&l, 0, 0x1000, 64);
+    lance_run(&l, s_lt + 20000);
+    check(s_wire_n == 1 && s_wire_len == 60, "wire: DTCR: the buffer's last four bytes (its CRC) not sent");
+    /* frames in */
+    lance_setup(&l, 0x0000, 4);
+    lance_rx(0, 0x2000);
+    lance_rx(1, 0x2100);
+    uint8_t f[100];
+    for (int i = 0; i < 100; i++) {
+        f[i] = (uint8_t)(i * 7);
+    }
+    memset(f, 0xFF, 6);                                 /* a short broadcast */
+    csr(&l, 0, AM7990_INEA);
+    s_lance_irq = false;
+    check(am7990_wire_receive(&l, f, 42, s_lt) == AM7990_WIRE_TAKEN, "wire: a broadcast taken");
+    uint8_t padded[64];
+    memcpy(padded, f, 42);
+    memset(padded + 42, 0, 18);
+    uint32_t crc = fcs(padded, 60);
+    check(get16(0x202) == 0x0300 && get16(0x206) == 64 && !memcmp(s_lmem + 0x2000, padded, 60) &&
+              s_lmem[0x2000 + 60] == (uint8_t)crc && s_lmem[0x2000 + 63] == (uint8_t)(crc >> 24),
+          "wire: padded to 60, its CRC after it, 64 bytes counted, STP and ENP");
+    check((csr_get(&l, 0) & AM7990_RINT) && s_lance_irq, "wire: RINT, the interrupt");
+    static const uint8_t station[6] = { 0x08, 0x00, 0x20, 0xC0, 0xFF, 0xEE };
+    memcpy(f, station, 6);
+    check(am7990_wire_receive(&l, f, 100, s_lt) == AM7990_WIRE_TAKEN && get16(0x20A) == 0x0300 &&
+              get16(0x20E) == 104 && !memcmp(s_lmem + 0x2100, f, 100),
+          "wire: the station's frame into the next entry");
+    f[5] = 0x01;                                        /* another station's */
+    check(am7990_wire_receive(&l, f, 100, s_lt) == AM7990_WIRE_DROPPED, "wire: another station's dropped");
+    memset(f, 0xFF, 6);
+    csr(&l, 0, AM7990_RINT);
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_BUSY && !(csr_get(&l, 0) & (AM7990_MISS | AM7990_RINT)),
+          "wire: no buffer: busy, no MISS");
+    lance_rx(0, 0x2000);
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_TAKEN, "wire: a buffer again: taken");
+    /* promiscuous: anyone's */
+    lance_setup(&l, 0x8000, 4);
+    lance_rx(0, 0x2000);
+    memcpy(f, station, 6);
+    f[5] = 0x01;
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_TAKEN, "wire: PROM: another station's taken");
+    /* the receiver off (DRX); external loopback: the cable returns the frame,
+       nothing to the host's network */
+    lance_setup(&l, 0x0001, 4);
+    lance_rx(0, 0x2000);
+    memset(f, 0xFF, 6);
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_DROPPED, "wire: DRX: dropped");
+    lance_setup(&l, 0x0004, 4);
+    lance_rx(0, 0x2000);
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_DROPPED, "wire: in loopback: the cable's frames dropped");
+    memset(s_lmem + 0x1000, 0xFF, 6);
+    s_wire_n = 0;
+    lance_send(&l, 0, 0x1000, 60);
+    lance_run(&l, s_lt + 20000);
+    check(s_wire_n == 0 && get16(0x202) == 0x0300 && get16(0x206) == 64 && !memcmp(s_lmem + 0x2000, s_lmem + 0x1000, 60),
+          "wire: external loopback: the frame back with its CRC, not on the network");
+    /* no transceiver: nothing from the wire */
+    const am7990_config_t bare = { .time_hz = 20000000, .dma_read = lance_read, .dma_write = lance_write,
+                                   .irq = lance_irq };
+    am7990_init(&l, &bare);
+    am7990_reset(&l, s_lt);
+    lance_setup(&l, 0x0000, 4);
+    lance_rx(0, 0x2000);
+    check(am7990_wire_receive(&l, f, 60, s_lt) == AM7990_WIRE_DROPPED, "wire: no transceiver: dropped");
+}
+
 /* ---- The bwtwo ---- */
 
 static bool s_fb_irq;
@@ -1773,6 +1896,7 @@ int main(void)
     diskcache_tests();
     sunos_tests();
     lance_tests();
+    lance_wire_tests();
     fb_tests();
     cg3_tests();
     kbd_tests();

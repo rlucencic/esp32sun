@@ -143,6 +143,10 @@ typedef struct {
      */
     sbusfb_type_t fb_type;
     uint8_t *fb_ram;
+    /* The Ethernet's cable (the LANCE's transceiver): a frame it put on the
+     * wire (destination first, no CRC), as its last bit leaves. NULL: none
+     * (no carrier: frames go nowhere, none arrive) */
+    void (*net_send)(void *ctx, const uint8_t *frame, int len);
     void *ctx;
 } sun4c_config_t;
 
@@ -235,6 +239,10 @@ void sun4c_irq(sun4c_t *m, int level, unsigned source, bool on);
  * false if its queue is full
  */
 bool sun4c_serial_input(sun4c_t *m, int line, uint8_t byte);
+/* A frame from the Ethernet's cable (destination first, no CRC): taken,
+ * dropped or busy (AM7990_WIRE_*: am7990.h). Between sun4c_run()s, on the
+ * machine's thread; with net_send set only */
+int sun4c_net_receive(sun4c_t *m, const uint8_t *frame, int len);
 /* A break on a serial line's receiver (on: the line held at space), the
  * console's abort when ttya is the console
  */

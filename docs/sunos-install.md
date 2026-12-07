@@ -143,3 +143,33 @@ Shell Tool from Shells, typing into it.
 - SunOS 4.0.3c's floppies don't boot with PROM 2.9 (their boot program
   wants the PROM's old boot table: the handbook gives 4.1.1 or later for
   PROMs 2.4 and up); the PROM reads them correctly.
+
+## The network (2026-12-07)
+
+The LANCE's cable is esp32emu's usernet, a NAT in user mode on the host
+(192.0.2.0/24): sun_host's `SUN_NET=1` (or `SUN_NET=2325:23` to forward
+the PC's 127.0.0.1:2325 to SunOS's telnet), sdlsun's Network row (on by
+default; 2324 to telnet, `SDLSUN_FORWARDS` for others). Not on the Tab5
+yet. The install answered "no network", so SunOS needs le0's address once,
+as root (the host name stays ss1; 127.0.0.1 keeps localhost):
+
+```sh
+echo ss1 > /etc/hostname.le0
+sed 's/^127.0.0.1.*/127.0.0.1 localhost/' /etc/hosts > /tmp/h
+echo '192.0.2.15 ss1 loghost' >> /tmp/h; cp /tmp/h /etc/hosts
+echo nameserver 192.0.2.3 > /etc/resolv.conf
+```
+
+then reboot (or `ifconfig le0 192.0.2.15 netmask 255.255.255.0 broadcast
+192.0.2.255 up`: in.routed, started at boot without le0, picks the
+default route up only after its next look). At boot le0 comes up,
+in.routed takes the default route from usernet's RIP (`netstat -rn`:
+default 192.0.2.2 UG), and 192.0.2.2 is the PC (its 127.0.0.1). Checked
+on sun_host and sdlsun (2026-12-07): `ping -s 192.0.2.2` (4-13 ms),
+`nslookup example.com` (server dns.usernet: usernet names its own
+addresses, as SunOS's nslookup insists on), `telnet <address> 80` and
+`HEAD /` (HTTP/1.1 200 OK), telnet to a server on the PC, and from the
+PC into SunOS's telnetd through the forward (root's shell in 0.7 s).
+SunOS 4's own `gethostbyname` doesn't use DNS (only /etc/hosts or NIS):
+names work in nslookup, not in telnet or ftp; ICMP beyond the gateway
+isn't forwarded. The PROM's network boot (RARP, TFTP) gets no answer.

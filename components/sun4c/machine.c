@@ -644,6 +644,19 @@ static void lance_irq(void *ctx, bool on)
     sun4c_irq(ctx, 5, 1, on);
 }
 
+static void lance_wire_send(void *ctx, const uint8_t *frame, int len)
+{
+    sun4c_t *m = ctx;
+    m->cfg.net_send(m->cfg.ctx, frame, len);
+}
+
+int sun4c_net_receive(sun4c_t *m, const uint8_t *frame, int len)
+{
+    int r = am7990_wire_receive(&m->lance, frame, len, sparc_clk(&m->cpu));
+    plan_events(m);
+    return r;
+}
+
 /* ---- SBus slot 3: the framebuffer card (sbusfb.h), its interrupt on SBus
  * level 5 (the CPU's 7). Its memory read through the translation caches
  * as RAM is (page_base()); written here, each write moving its line's key
@@ -1244,7 +1257,8 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
         ncr53c90_attach(&m->esp, id, cfg->scsi[id]);
     }
     const am7990_config_t lance = { .time_hz = m->info->cpu_hz, .ctx = m, .dma_read = lance_dma_read,
-                                    .dma_write = lance_dma_write, .dma_granted = dvma_enabled, .irq = lance_irq };
+                                    .dma_write = lance_dma_write, .dma_granted = dvma_enabled, .irq = lance_irq,
+                                    .wire_send = cfg->net_send ? lance_wire_send : NULL };
     am7990_init(&m->lance, &lance);
     const s4dma_config_t dma = { .ctx = m, .dvma_read = dvma_read, .dvma_write = dvma_write,
                                  .dvma_enabled = dvma_enabled, .irq = dma_irq, .device_reset = dma_device_reset,

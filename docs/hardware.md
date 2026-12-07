@@ -408,6 +408,18 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   CERR, TINT): "Lost Carrier  (transceiver cable problem?)" and "ARP/RARP
   send failed.  Check Ethernet cable and transceiver.", then again at
   longer intervals, as a real SS1 without a cable.
+- With a cable (2026-12-07, `am7990.h`'s `wire_send`: esp32emu's usernet in
+  sun_host and sdlsun): a frame goes out whole as its last bit leaves (no
+  LCAR, no CERR; with DTCR its last four bytes, the software's CRC, off the
+  host's frame), the host's come in through `am7990_wire_receive()`
+  (padded to 60, the address filter, the CRC stored after it as the LANCE
+  does, the message count with it: SunOS's le driver takes the four
+  off); one that finds no buffer waits for the host to offer it again
+  (ours: no MISS); external loopback (LOOP alone) returns the frame as
+  the cable would, nothing to the host's network; in loopback the cable's
+  frames don't arrive. The PROM's network boot then prints "Timeout
+  waiting for ARP/RARP packet" instead of "Lost Carrier" (usernet
+  answers no RARP: no diskless boot).
 
 ## The audio chip: AMD Am79C30A [AMD; PM 4.2.1.9; NB]
 

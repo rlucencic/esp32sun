@@ -10,14 +10,19 @@
  * and receive rings' descriptors and their polling, the INTR pin, the
  * hard reset and STOP.
  *
- * No network is attached (no transceiver on the AUI port): a frame goes
- * out as the LANCE sends it and nothing answers, so RENA never rises while
- * it transmits (LCAR, loss of carrier, in TMD3) and no heartbeat follows
- * (CERR in CSR0); nothing is ever received from the wire. Internal
- * loopback (the mode's LOOP and INTL) does reach the receiver: the frame
+ * The wire: with a transceiver on the AUI port (`wire_send`, the host's
+ * network: esp32emu's usernet) a frame goes out whole as its last bit
+ * leaves and the host's come in through am7990_wire_receive(): the address
+ * filter, the receive ring, the CRC stored after the frame as the LANCE
+ * does. Without one nothing answers, so RENA never rises while it
+ * transmits (LCAR, loss of carrier, in TMD3) and no heartbeat follows
+ * (CERR in CSR0); nothing is received from the wire. Internal loopback
+ * (the mode's LOOP and INTL) reaches the receiver either way: the frame
  * (and its CRC unless DTCR) through the address filter into the receive
- * ring. Not here: collisions (COLL forces none), BABL, the silo's
- * underflow and overflow timing, external loopback's return (no cable).
+ * ring; external loopback (LOOP alone) the same with a transceiver (its
+ * cable returns it), nothing put on the host's network. Not here:
+ * collisions (COLL forces none), BABL, the silo's underflow and overflow
+ * timing.
  *
  * Memory goes through the machine (the LANCE's 24-bit addresses; the bus
  * puts the byte at an even address on DAL15:8, as the SPARCstation's
@@ -42,6 +47,10 @@ typedef struct {
      */
     bool (*dma_granted)(void *ctx);
     void (*irq)(void *ctx, bool on);            /* INTR (asserted: on) */
+    /* The transceiver: a frame on the wire (destination first, no CRC), as
+     * its last bit leaves. NULL: none (LCAR and CERR, nothing received)
+     */
+    void (*wire_send)(void *ctx, const uint8_t *frame, int len);
 } am7990_config_t;
 
 /* CSR0's bits */
@@ -89,3 +98,12 @@ void am7990_write(am7990_t *l, int adr, uint16_t v, uint64_t now);
 void am7990_sync(am7990_t *l, uint64_t now);
 /* When something will next happen (UINT64_MAX: nothing planned) */
 uint64_t am7990_next_event(const am7990_t *l);
+/* A frame from the wire (destination first, no CRC; under 60 bytes
+ * padded): AM7990_WIRE_TAKEN (into the receive ring with its CRC),
+ * AM7990_WIRE_DROPPED (the receiver off, stopped or in loopback, the
+ * address filter's, no transceiver, a memory error: gone, as on a real
+ * cable), AM7990_WIRE_BUSY (the ring's next entry not the LANCE's, or its
+ * DMA not granted: offered again later; ours, where a real LANCE would
+ * count MISS and lose it) */
+enum { AM7990_WIRE_TAKEN, AM7990_WIRE_DROPPED, AM7990_WIRE_BUSY };
+int am7990_wire_receive(am7990_t *l, const uint8_t *frame, int len, uint64_t now);

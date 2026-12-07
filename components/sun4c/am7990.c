@@ -391,10 +391,18 @@ static void sent(am7990_t *l)
 {
     l->sent_at = NEVER;
     bool internal = (l->mode & (MODE_LOOP | MODE_INTL)) == (MODE_LOOP | MODE_INTL);
+    bool wire = l->cfg.wire_send != NULL;
+    bool looped = internal || (wire && (l->mode & MODE_LOOP));     /* (external loopback: the cable returns it) */
     uint16_t t3 = l->sent_tmd3, t1 = (uint16_t)(l->sent_tmd1 & ~MD1_OWN);
-    if (!internal) {                            /* no transceiver: no carrier while sending, no heartbeat */
+    if (!internal && !wire) {                   /* no transceiver: no carrier while sending, no heartbeat */
         t3 |= TMD3_LCAR;
         l->csr0 |= AM7990_CERR;
+    }
+    if (wire && !(l->mode & MODE_LOOP)) {       /* onto the host's network: the frame without its CRC */
+        int n = l->frame_n - ((l->mode & MODE_DTCR) ? 4 : 0);
+        if (n >= 14 && n <= AM7990_FRAME_MAX - 22) {
+            l->cfg.wire_send(l->cfg.ctx, l->frame, n);
+        }
     }
     if (t3 & (TMD3_LCOL | TMD3_LCAR | TMD3_UFLO | TMD3_RTRY)) {
         t1 |= MD1_ERR;
@@ -407,7 +415,7 @@ static void sent(am7990_t *l)
     }
     l->tx = (l->sent_entry + 1) & (l->tlen - 1);
     l->csr0 |= AM7990_TINT;
-    if (internal && (l->csr0 & AM7990_RXON)) {
+    if (looped && (l->csr0 & AM7990_RXON)) {
         int n = l->frame_n;
         if (!(l->mode & MODE_DTCR)) {           /* the CRC generated goes into memory with the frame */
             uint32_t crc = ~crc_reg(l->frame, n);
@@ -422,6 +430,35 @@ static void sent(am7990_t *l)
         l->poll_at = l->now + ns(l, GAP_NS);
     }
     update_irq(l);
+}
+
+int am7990_wire_receive(am7990_t *l, const uint8_t *frame, int len, uint64_t now)
+{
+    am7990_sync(l, now);
+    if (!l->cfg.wire_send || len < 14 || len > AM7990_FRAME_MAX - 22 || !(l->csr0 & AM7990_RXON) ||
+        (l->mode & MODE_LOOP) || !accepted(l, frame)) {
+        return AM7990_WIRE_DROPPED;
+    }
+    if (!granted(l)) {
+        return AM7990_WIRE_BUSY;
+    }
+    uint16_t r1;
+    if (!get16(l, desc(l->rdra, l->rx, 1), &r1)) {
+        return AM7990_WIRE_DROPPED;                     /* (MERR) */
+    }
+    if (!(r1 & MD1_OWN)) {
+        return AM7990_WIRE_BUSY;
+    }
+    uint8_t buf[AM7990_FRAME_MAX + 4];
+    int n = len < 60 ? 60 : len;
+    memcpy(buf, frame, (size_t)len);
+    memset(buf + len, 0, (size_t)(n - len));
+    uint32_t crc = ~crc_reg(buf, n);                    /* (the frame's FCS, as the LANCE stores it) */
+    for (int i = 0; i < 4; i++) {
+        buf[n + i] = (uint8_t)(crc >> (8 * i));
+    }
+    receive(l, buf, n + 4);
+    return AM7990_WIRE_TAKEN;
 }
 
 uint64_t am7990_next_event(const am7990_t *l)

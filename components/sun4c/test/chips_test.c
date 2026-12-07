@@ -1119,7 +1119,7 @@ static void esp_target_tests(void)
 
 static bool s_audio_irq;
 static int s_samples;
-static uint8_t s_last_sample;
+static int16_t s_last_sample;
 
 static void audio_irq(void *ctx, bool on)
 {
@@ -1127,11 +1127,29 @@ static void audio_irq(void *ctx, bool on)
     s_audio_irq = on;
 }
 
-static void audio_out(void *ctx, uint8_t v)
+static void audio_out(void *ctx, int16_t v)
 {
     (void)ctx;
     s_samples++;
     s_last_sample = v;
+}
+
+/* An indirect register's bytes */
+static void audio_ireg(am79c30_t *a, uint8_t cr, const uint8_t *b, int n, uint64_t t)
+{
+    am79c30_write(a, 0, cr, t);
+    for (int i = 0; i < n; i++) {
+        am79c30_write(a, 1, b[i], t);
+    }
+}
+
+/* One frame's sample of byte b */
+static int16_t audio_frame(am79c30_t *a, uint8_t b, uint64_t *t)
+{
+    am79c30_write(a, 5, b, *t);
+    *t += 2500;
+    am79c30_sync(a, *t);
+    return s_last_sample;
 }
 
 static void audio_tests(void)
@@ -1164,7 +1182,7 @@ static void audio_tests(void)
     am79c30_sync(&a, t + 2500 - 1);
     check(s_samples == 0 && am79c30_next_event(&a) == 2500, "Bb frames every 125 us once connected");
     am79c30_sync(&a, t + 2500);
-    check(s_samples == 1 && s_last_sample == 0x5A && !s_audio_irq, "a frame: BBTB's byte out; INT disabled by INIT");
+    check(s_samples == 1 && s_last_sample == -556 && !s_audio_irq, "a frame: BBTB's byte (mu-law 5A: -556) out; INT disabled by INIT");
     check(am79c30_read(&a, 5, t + 2500) == 0xFF && am79c30_read(&a, 0, t + 2500) == 0x10 &&
           am79c30_read(&a, 0, t + 2500) == 0x00, "BBRB silence; IR bit 4, cleared by its read");
     am79c30_write(&a, 0, 0x21, t + 2500);
@@ -1176,6 +1194,38 @@ static void audio_tests(void)
     am79c30_write(&a, 0, 0x43, t + 5000);
     am79c30_write(&a, 1, 0x00, t + 5000);
     check(am79c30_next_event(&a) == UINT64_MAX, "Bb disconnected: no frames");
+    /* the receive path: mu-law and A-law, GR and GER as the sheet codes them,
+       the D/A looped back */
+    am79c30_write(&a, 0, 0x43, t);
+    am79c30_write(&a, 1, 0x43, t);              /* (Bb<->Ba again) */
+    t = 10000;
+    am79c30_sync(&a, t);
+    check(audio_frame(&a, 0x80, &t) == 32124 && audio_frame(&a, 0x00, &t) == -32124 && audio_frame(&a, 0xFF, &t) == 0,
+          "mu-law: 80 full scale, 00 its negative, FF silence");
+    audio_ireg(&a, 0x64, (const uint8_t[]){ 0x91, 0x9F }, 2, t);   /* GR 9F91: -6 dB */
+    check(audio_frame(&a, 0x80, &t) == 32124, "GR coded but not enabled: 0 dB");
+    audio_ireg(&a, 0x69, (const uint8_t[]){ 0x04 }, 1, t);
+    int16_t s = audio_frame(&a, 0x80, &t);
+    check(s > 15950 && s < 16150, "GR 9F91 enabled: -6 dB");
+    audio_ireg(&a, 0x64, (const uint8_t[]){ 0xF9, 0x91 }, 2, t);   /* GR 91F9: -12 dB */
+    s = audio_frame(&a, 0x80, &t);
+    check(s > 8000 && s < 8120, "GR 91F9: -12 dB");
+    audio_ireg(&a, 0x64, (const uint8_t[]){ 0x08, 0x08 }, 2, t);   /* GR 0808: 0 dB */
+    check(audio_frame(&a, 0x80, &t) == 32124, "GR 0808: 0 dB");
+    audio_ireg(&a, 0x65, (const uint8_t[]){ 0x0F, 0x00 }, 2, t);   /* GER 000F: +18 dB */
+    audio_ireg(&a, 0x69, (const uint8_t[]){ 0x0C }, 1, t);
+    s = audio_frame(&a, 0x5A, &t);
+    check(s < -4380 && s > -4450, "GER 000F: +18 dB (x7.94)");
+    check(audio_frame(&a, 0x80, &t) == 32767, "GER +18 dB on full scale: clipped");
+    audio_ireg(&a, 0x65, (const uint8_t[]){ 0x99, 0x00 }, 2, t);   /* GER 0099: 0 dB */
+    check(audio_frame(&a, 0x80, &t) == 32124, "GER 0099: 0 dB");
+    audio_ireg(&a, 0x65, (const uint8_t[]){ 0x08, 0x00 }, 2, t);   /* GER 0008: nothing */
+    check(audio_frame(&a, 0x80, &t) == 0, "GER 0008: infinite attenuation");
+    audio_ireg(&a, 0x69, (const uint8_t[]){ 0x01 }, 1, t);         /* A-law, the gains off */
+    check(audio_frame(&a, 0xAA, &t) == 32256 && audio_frame(&a, 0xD5, &t) == 8 && audio_frame(&a, 0x2A, &t) == -32256,
+          "A-law: AA full scale, D5 the smallest step, 2A full scale negative");
+    audio_ireg(&a, 0x6C, (const uint8_t[]){ 0x04 }, 1, t);         /* MMR3: digital loopback 2 */
+    check(audio_frame(&a, 0xAA, &t) == 0, "MMR3's D/A loopback: the outputs off");
 }
 
 /* ---- The disk image window ---- */

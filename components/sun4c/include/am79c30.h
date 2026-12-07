@@ -15,9 +15,16 @@
  * main audio processor (channel Ba): while INIT selects active voice and
  * data and an MCR connects Ba and Bb, a frame every 125 us moves the byte
  * written to BBTB to the audio processor and its sample into BBRB, and
- * sets IR bit 4 (the Bb/Bc buffer interrupt) when MCR4 enables it. Its
- * samples go to the host through sample_out (none yet: sound is phase 6);
- * the microphone gives silence (0xFF, mu-law's zero). The ISDN side (the
+ * sets IR bit 4 (the Bb/Bc buffer interrupt) when MCR4 enables it. The
+ * main audio processor's receive path makes the byte a sample for the
+ * host (sample_out, 8000 a second): expanded as mu-law or A-law (MMR1 bit
+ * 0), through the GR and GER gains when MMR1 enables them (their 16-bit
+ * codes as the data sheet's tables have them: GR 1 + A3(1 + A2(1 + A1(1 +
+ * A0))), GER (1 + A0)(1 + A1)(1 + A2)(1 + A3), Ai = (-1)^Si 2^-Mi), the
+ * earpiece and the loudspeaker alike (one output on the host), nothing
+ * while MMR3 loops the D/A back. Not modelled: the R filter, the sidetone
+ * (the microphone gives silence: 0xFF, mu-law's zero), the tone
+ * generators and ringer. The ISDN side (the
  * line interface unit, the D-channel's data link controller, the
  * peripheral port) has no line attached: its registers are stored, its
  * status registers read 0, it never interrupts.
@@ -31,7 +38,9 @@ typedef struct {
     uint32_t time_hz;
     void *ctx;
     void (*irq)(void *ctx, bool on);                /* INT */
-    void (*sample_out)(void *ctx, uint8_t sample);  /* the audio processor's output (mu-law or A-law): NULL none */
+    /* The audio processor's output, a 16-bit linear sample a frame (8 kHz)
+       while the Bb channel runs: NULL none */
+    void (*sample_out)(void *ctx, int16_t sample);
 } am79c30_config_t;
 
 typedef struct {
@@ -50,6 +59,7 @@ typedef struct {
     uint8_t map[46 + 3];            /* X (16), R (16), GX, GR, GER, STG, FTGR, ATGR (2 each), MMR1, MMR2; MMR3, STRA, STRF */
     uint8_t dlc[24];                /* FRAR1-3, SRAR1-3, TAR, DRLR, DTCR, DMR1, DMR2, RNGR1-2, FRAR4, SRAR4, DMR3, DMR4, EFCR */
     uint8_t pp[8];                  /* PPCR1, PPIER, MTDR, CITDR0, CITDR1, PPCR2 */
+    int32_t gain_q12;               /* the receive path's gain now (4096: 0 dB) */
 } am79c30_t;
 
 void am79c30_init(am79c30_t *a, const am79c30_config_t *cfg);

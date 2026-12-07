@@ -440,9 +440,36 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
 - Emulated (2026-12-05, `am79c30.c`): the registers, Table 3's byte
   sequences, IR, INT and INIT's disable, the Bb frame (BBTB's byte to the
   audio processor, BBRB silence 0xFF, IR bit 4) while INIT is active and
-  an MCR connects Ba and Bb. Not: sound out (the samples go to a callback
-  nobody takes yet), the ISDN side (no line: its status registers read
-  0, it never interrupts), the coefficients' effect.
+  an MCR connects Ba and Bb. Not: the ISDN side (no line: its status
+  registers read 0, it never interrupts).
+- The receive path (2026-12-07, the data sheet pp. 3-25 to 3-31): the
+  expander (MMR1 bit 0: A-law, else mu-law), GR, GER, the R filter, the
+  sidetone, the tone generators, the interpolators, the DAC; MMR2 bit 1
+  the loudspeaker (LS1/LS2) or the earpiece (EAR1/EAR2), MMR3 bit 1 both,
+  bit 2 (digital loopback 2) neither. The 16-bit gain codes (LSB first:
+  S1 M1 S0 M0, then S3 M3 S2 M2; Ai = (-1)^Si 2^-Mi): GR, GX and STG are
+  1 + A3(1 + A2(1 + A1(1 + A0))) and GER (1 + A0)(1 + A1)(1 + A2)(1 + A3),
+  both worked out from the sheet's tables (GR 0808 0 dB, 9F91 -6, 91F9 -12,
+  A2A2 -3; GX 000E +12; STG 8B7C -18; GER 0099 0, 000F +18, 40DD +6, AAAA
+  -10, 0008 off) and checked against every row tried; the sheet gives
+  only the X/R filters' nested formula. GR above 0 dB works though the
+  sheet's range stops there: NetBSD and SunOS program GR from the GX
+  table (up to +12 dB).
+- SunOS 4.1.4's settings (traced 2026-12-07): INIT 05, MCR1 43, MCR4 08,
+  MMR1 4E (GX, GR, GER, STG; no X or R filter), MMR2 03 (the loudspeaker,
+  AINB), GX 2AE5 (+1.5 dB), GR 03BA (+6.5 dB), GER 431F (+5 dB), STG 9008
+  (off): a receive gain of x3.76 (+11.5 dB), so a mu-law tone at half
+  scale clips. It sets the chip running at boot and keeps feeding it
+  silence. A close of /dev/audio drops what's still queued (a `dd` to it
+  stopped after three of its four 8 KB buffers; with the descriptor kept
+  open all of it played): SunOS's own players drain first.
+- Emulated (2026-12-07): the expander, GR and GER (when MMR1 enables
+  them), clipping to 16 bits, the outputs off in loopback 2; a sample a
+  frame to the machine's `audio_out`. Not: the R and X filters (SunOS
+  leaves them off), the sidetone (the microphone is silence), the tone
+  generators and ringer, the secondary ringer. The hosts add what the
+  analog side does: a ~5 Hz high-pass (the coupled output: the chip
+  holds its last byte when SunOS stops mid-wave).
 
 ## Firmware
 

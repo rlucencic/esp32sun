@@ -147,6 +147,10 @@ typedef struct {
      * wire (destination first, no CRC), as its last bit leaves. NULL: none
      * (no carrier: frames go nowhere, none arrive) */
     void (*net_send)(void *ctx, const uint8_t *frame, int len);
+    /* The audio chip's output (the Am79C30A's receive path: the speaker
+     * and the headphones alike): a 16-bit sample 8000 times a second of
+     * the machine's time while SunOS plays, nothing in between. NULL: none */
+    void (*audio_out)(void *ctx, int16_t sample);
     void *ctx;
 } sun4c_config_t;
 

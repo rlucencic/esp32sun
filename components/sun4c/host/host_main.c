@@ -38,6 +38,8 @@
  *   SUN_MOUSE=<ms>:<dx>,<dy>,<buttons>[;...]   the mouse at those times (x right, y down;
  *                      buttons 1 left, 2 right, 4 middle)
  *   SUN_FBTEXT         the screen's text printed at the end
+ *   SUN_AUDIO=<file>   the audio chip's output: 16-bit samples (the PC's byte order), 8000 a
+ *                      second of the machine's time while SunOS plays
  *   SUN_NET=1          the Ethernet on esp32emu's usernet (192.0.2.0/24: the gateway
  *                      192.0.2.2 is this PC's 127.0.0.1 and the way out, DNS at .3);
  *                      SUN_NET=<host port>:<guest port>[,...] also forwards this PC's
@@ -61,6 +63,21 @@
 #include "sunkbd.h"
 
 static sun4c_t s_m;
+
+/* ---- The audio chip's samples (SUN_AUDIO) ---- */
+
+static FILE *s_audio_file;
+static uint64_t s_audio_samples, s_audio_first_clk;
+
+static void audio_out(void *ctx, int16_t sample)
+{
+    (void)ctx;
+    if (!s_audio_samples) {
+        s_audio_first_clk = sparc_clk(&s_m.cpu);
+    }
+    fwrite(&sample, 2, 1, s_audio_file);
+    s_audio_samples++;
+}
 
 /* ---- The Ethernet on usernet (SUN_NET) ---- */
 
@@ -656,6 +673,14 @@ int main(int argc, char **argv)
         s_fb_ram = calloc(1, sbusfb_ram_bytes(cfg.fb_type));
         cfg.fb_ram = s_fb_ram;
     }
+    if ((e = getenv("SUN_AUDIO")) && *e) {
+        s_audio_file = fopen(e, "wb");
+        if (!s_audio_file) {
+            fprintf(stderr, "SUN_AUDIO: can't write %s\n", e);
+            return 1;
+        }
+        cfg.audio_out = audio_out;
+    }
     if ((e = getenv("SUN_NET")) && *e && strcmp(e, "0")) {
         if (!net_start(e)) {
             return 1;
@@ -816,6 +841,17 @@ int main(int argc, char **argv)
     }
     if (s_m.cpu.error_mode) {
         printf("error mode: trap %02X with traps disabled\n", s_m.cpu.last_tt);
+    }
+    if (s_audio_file) {
+        const uint8_t *mp = s_m.audio.map;
+        fprintf(stderr, "audio: INIT %02X MCR %02X %02X %02X %02X MMR1 %02X MMR2 %02X MMR3 %02X GX %02X%02X GR %02X%02X "
+                "GER %02X%02X STG %02X%02X: the receive gain x%.3f\n", s_m.audio.init, s_m.audio.mcr[0], s_m.audio.mcr[1],
+                s_m.audio.mcr[2], s_m.audio.mcr[3], mp[44], mp[45], mp[46], mp[33], mp[32], mp[35], mp[34], mp[37], mp[36],
+                mp[39], mp[38], s_m.audio.gain_q12 / 4096.0);
+        fclose(s_audio_file);
+        fprintf(stderr, "audio: %llu samples (%.2f s at 8 kHz), the first at %.3f ms\n",
+                (unsigned long long)s_audio_samples, (double)s_audio_samples / 8000.0,
+                (double)s_audio_first_clk / s_m.clk_us / 1000.0);
     }
     ring();
     state();

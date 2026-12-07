@@ -22,6 +22,86 @@
 #define NEVER   UINT64_MAX
 
 enum { IR_BBUFF = 0x10, INIT_INT_OFF = 0x04, MCR4_INT_EN = 0x08, CH_BA = 3, CH_BB = 4 };
+enum { MMR1_ALAW = 0x01, MMR1_GR = 0x04, MMR1_GER = 0x08, MMR3_DLB2 = 0x04 };
+#define MAP_GR      34                  /* (map[]: the GR code, LSB first) */
+#define MAP_GER     36
+#define MAP_MMR1    44
+#define MAP_MMR3    46
+
+/* ---- The main audio processor's receive path ---- */
+
+/* G.711: a mu-law or A-law byte as a 16-bit sample */
+static int16_t mulaw(uint8_t u)
+{
+    u = (uint8_t)~u;
+    int t = (((u & 0x0F) << 3) + 0x84) << ((u & 0x70) >> 4);
+    return (int16_t)((u & 0x80) ? 0x84 - t : t - 0x84);
+}
+
+static int16_t alaw(uint8_t a)
+{
+    a ^= 0x55;
+    int seg = (a & 0x70) >> 4, t = (a & 0x0F) << 4;
+    t += seg ? 0x108 : 8;
+    if (seg > 1) {
+        t <<= seg - 1;
+    }
+    return (int16_t)((a & 0x80) ? t : -t);
+}
+
+/* A gain code's four CSD terms Ai = (-1)^Si 2^-Mi (LSB: S1 M1 S0 M0, MSB:
+ * S3 M3 S2 M2), the data sheet's coefficient format */
+static void csd_terms(const uint8_t *code, float A[4])
+{
+    uint8_t f[4] = { (uint8_t)(code[0] & 15), (uint8_t)(code[0] >> 4), (uint8_t)(code[1] & 15), (uint8_t)(code[1] >> 4) };
+    for (int i = 0; i < 4; i++) {
+        A[i] = ((f[i] & 8) ? -1.0f : 1.0f) / (float)(1u << (f[i] & 7));
+    }
+}
+
+/* GR (and GX, STG): 1 + A3(1 + A2(1 + A1(1 + A0))): the sheet's codes give
+ * their dB so (0808 0, 9F91 -6, 91F9 -12, A2A2 -3, 000E +12, 8B7C -18;
+ * 9008 nothing) */
+static float gain_gr(const uint8_t *code)
+{
+    float A[4];
+    csd_terms(code, A);
+    return 1.0f + A[3] * (1.0f + A[2] * (1.0f + A[1] * (1.0f + A[0])));
+}
+
+/* GER: (1 + A0)(1 + A1)(1 + A2)(1 + A3): Table 6's codes so (0099 0 dB,
+ * 000F +18, 40DD +6, AAAA -10; 0008 nothing) */
+static float gain_ger(const uint8_t *code)
+{
+    float A[4];
+    csd_terms(code, A);
+    return (1.0f + A[0]) * (1.0f + A[1]) * (1.0f + A[2]) * (1.0f + A[3]);
+}
+
+static void update_gain(am79c30_t *a)
+{
+    float g = 1.0f;
+    if (a->map[MAP_MMR1] & MMR1_GR) {
+        g *= gain_gr(&a->map[MAP_GR]);
+    }
+    if (a->map[MAP_MMR1] & MMR1_GER) {
+        g *= gain_ger(&a->map[MAP_GER]);
+    }
+    if (a->map[MAP_MMR3] & MMR3_DLB2) {
+        g = 0.0f;                               /* (the D/A looped back: EAR and LS off) */
+    }
+    if (g < 0.0f) {
+        g = -g;                                 /* (a sign only inverts the wave) */
+    }
+    a->gain_q12 = (int32_t)(g * 4096.0f + 0.5f);
+}
+
+static int16_t receive(const am79c30_t *a, uint8_t byte)
+{
+    int32_t s = (a->map[MAP_MMR1] & MMR1_ALAW) ? alaw(byte) : mulaw(byte);
+    int64_t v = ((int64_t)s * a->gain_q12) >> 12;
+    return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
 
 static void update_irq(am79c30_t *a)
 {
@@ -80,7 +160,9 @@ void am79c30_reset(am79c30_t *a, uint64_t now)
     a->irq = irq;
     a->now = now;
     a->bbrb = a->bcrb = 0xFF;
+    a->bbtb = a->bctb = 0xFF;                   /* (ours: silence until the software writes) */
     a->next_frame = NEVER;
+    update_gain(a);
     update_irq(a);
 }
 
@@ -150,7 +232,7 @@ void am79c30_sync(am79c30_t *a, uint64_t now)
     while (a->next_frame <= now) {
         a->now = a->next_frame;
         if (a->cfg.sample_out) {
-            a->cfg.sample_out(a->cfg.ctx, a->bbtb);
+            a->cfg.sample_out(a->cfg.ctx, receive(a, a->bbtb));
         }
         a->bbrb = 0xFF;                         /* the microphone: silence */
         if (a->mcr[3] & MCR4_INT_EN) {
@@ -206,6 +288,8 @@ void am79c30_write(am79c30_t *a, int reg, uint8_t v, uint64_t now)
         if (a->cr == 0x21 || (a->cr >= 0x41 && a->cr <= 0x45)) {
             plan(a);                            /* (INIT, the MUX: the frames start or stop) */
             update_irq(a);
+        } else if (a->cr >= 0x61 && a->cr <= 0x6E) {
+            update_gain(a);                     /* (the MAP's registers) */
         }
         break;
     }

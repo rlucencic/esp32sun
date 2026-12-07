@@ -19,6 +19,7 @@
  */
 #include <fcntl.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -715,6 +716,91 @@ static void storage(bool sd_card)
     (void)sd_card;
 }
 
+
+/* ---- Sound: the audio chip's samples (am79c30.h), 8000 a second of the
+ * machine's time while SunOS plays. Each frame moves exactly its share
+ * (121-122) into the ring the speaker's task reads (one producer, one
+ * consumer: the emulation task and the speaker's): what the chip made, the
+ * last sample held over a short gap, silence while nothing plays, a backlog
+ * over 64 samples dropped; through a high-pass of ~5 Hz, as the machine's
+ * coupled analog output (the chip keeps sending its last byte when SunOS
+ * stops mid-wave). The queues in PSRAM (internal RAM is the machine's) ---- */
+
+#define SUN_AUDIO_HZ    8000
+#define CHIPQ           1024
+#define AUDIO_RING      4096            /* (a power of two: half a second) */
+
+static int16_t *s_chipq, *s_ring;
+static unsigned s_chipq_r, s_chipq_w;
+static volatile uint32_t s_ring_head, s_ring_tail;
+static unsigned s_audio_rem;
+static int16_t s_audio_last;
+static float s_dc_x, s_dc_y;
+static uint32_t s_audio_samples;
+
+static void audio_out(void *ctx, int16_t sample)
+{
+    (void)ctx;
+    if (s_chipq && s_chipq_w - s_chipq_r < CHIPQ) {
+        s_chipq[s_chipq_w++ % CHIPQ] = sample;
+    }
+    s_audio_samples++;
+}
+
+static void audio_frame(void)
+{
+    if (!s_ring) {
+        return;
+    }
+    s_audio_rem += SUN_AUDIO_HZ;
+    int n = (int)(s_audio_rem / 66);
+    s_audio_rem %= 66;
+    unsigned have = s_chipq_w - s_chipq_r;
+    if (have > (unsigned)n + 64) {
+        s_chipq_r += have - (unsigned)n;
+        have = (unsigned)n;
+    }
+    bool playing = have > 0;
+    uint32_t head = s_ring_head;
+    for (int i = 0; i < n; i++) {
+        if (s_chipq_w != s_chipq_r) {
+            s_audio_last = s_chipq[s_chipq_r++ % CHIPQ];
+        } else if (!playing) {
+            s_audio_last = 0;
+        }
+        float y = (float)s_audio_last - s_dc_x + 0.996f * s_dc_y;
+        s_dc_x = (float)s_audio_last;
+        s_dc_y = y;
+        if (head - s_ring_tail < AUDIO_RING) {
+            s_ring[head % AUDIO_RING] = (int16_t)(y > 32767.0f ? 32767 : y < -32768.0f ? -32768 : (int)y);
+            head++;
+        }
+    }
+    s_ring_head = head;
+}
+
+static void sun_audio_enable(bool on)
+{
+    (void)on;
+    s_ring_tail = s_ring_head;
+}
+
+static int sun_audio_render(int16_t *dst, int frames)
+{
+    uint32_t tail = s_ring_tail, n = s_ring_head - tail;
+    n = n < (uint32_t)frames ? n : (uint32_t)frames;
+    for (uint32_t i = 0; i < n; i++) {
+        dst[2 * i] = dst[2 * i + 1] = s_ring[(tail + i) % AUDIO_RING];
+    }
+    s_ring_tail = tail + n;
+    return (int)n;
+}
+
+static int sun_audio_pending(void)
+{
+    return (int)(s_ring_head - s_ring_tail);
+}
+
 static bool start(void)
 {
     const sun4c_model_info_t *m = sun4c_model_info(settings.model);
@@ -739,7 +825,15 @@ static bool start(void)
     sun4c_config_t cfg = { .model = settings.model, .prom = s_prom, .cache_ram = s_cache_ram, .log = machine_log,
                            .serial_tx = serial_tx, .nvram = s_nvram, .time_now = host_time,
                            .floppy_ejected = floppy_ejected, .fb_type = s_fb_ram ? settings.fb : SBUSFB_NONE,
-                           .fb_ram = s_fb_ram };
+                           .fb_ram = s_fb_ram, .audio_out = audio_out };
+    if (!s_ring) {
+        s_chipq = heap_caps_malloc(CHIPQ * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        s_ring = heap_caps_calloc(AUDIO_RING, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        if (!s_chipq || !s_ring) {
+            ESP_LOGW(TAG, "no room for the sound's queues: no sound");
+        }
+    }
+    s_chipq_r = s_chipq_w = 0;
     for (int d = 0; d < 3 && s_scsi; d++) {
         cfg.scsi[s_target_id[d]] = &s_scsi[d];
     }
@@ -792,6 +886,7 @@ static void run_frame(void)
     s_frame_rem = (hz + s_frame_rem) % 66;
     type_drain();
     sun4c_run(s_mach, sparc_clk(&s_mach->cpu) + clocks);
+    audio_frame();
     if (!s_show_fb && sbusfb_video(&s_mach->fb)) {
         s_show_fb = true;                       /* (the PROM's console on the framebuffer: the screen and the keys follow) */
     }
@@ -975,6 +1070,17 @@ static void status(emu_json_t *j, int section)
     snprintf(text, sizeof(text), "%s (%s, sun4c): a %s, %u MB; boot PROM %s", m->name, m->sun_name, m->cpu,
              (unsigned)settings.ram_mb, s_prom_known ? s_prom_known->version : "not known");
     emu_json_row(j, "System", text);
+    if (s_running) {
+        const am79c30_t *au = &s_mach->audio;
+        bool on = au->next_frame != UINT64_MAX;
+        float g = (float)au->gain_q12 / 4096.0f;
+        char st[200];
+        snprintf(st, sizeof(st), "Am79C30A: %s, the output gain %+.1f dB <span class=\"dim\">(SunOS's volume)</span> to "
+                 "the %s; %u s of samples", on ? ((au->map[44] & 1) ? "8 kHz A-law" : "8 kHz mu-law") : "idle",
+                 g > 0.0f ? 20.0f * log10f(g) : -99.0f, (au->map[45] & 2) ? "speaker" : "headphones",
+                 (unsigned)(s_audio_samples / 8000));
+        emu_json_row(j, "Sound", st);
+    }
     if (settings.fb == SBUSFB_NONE) {
         emu_json_row(j, "Screen", "No framebuffer (a server): the terminal on ttya, no keyboard or mouse");
     } else if (s_running) {
@@ -1104,6 +1210,10 @@ static const emu_machine_t machine = {
     .console_command = console_command,
     .typing = typing,
     .every_second = every_second,
+    .audio_hz = SUN_AUDIO_HZ,
+    .audio_enable = sun_audio_enable,
+    .audio_render = sun_audio_render,
+    .audio_pending = sun_audio_pending,
 };
 
 void app_main(void)

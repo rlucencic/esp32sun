@@ -24,7 +24,14 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    (`tools/sunos414/2-suninstall.txt` answers `vt100`).
 3. Speed on the Tab5 (below): the SCC's polling, then the question of a
    translating core as esp32ami's 68EC020 got.
-4. Sound: the Am79C30A's samples (mu-law, 8 kHz) to the host (phase 6).
+4. Sound: done on the PC (2026-12-07): the Am79C30A's receive path
+   (mu-law/A-law, GR and GER as the sheet codes them: docs/hardware.md),
+   its 8 kHz samples to sdlsun's sound and to sun_host's `SUN_AUDIO` file;
+   SunOS 4.1.4 playing a mu-law tone (1000 Hz, then 440 Hz) from a raw
+   diskette into /dev/audio comes out at those frequencies, whole, no
+   gaps, at SunOS's +11.5 dB. On the Tab5: built (the speaker task reads a
+   ring in PSRAM), not tried on the board. Left: the Type 4's bell and
+   click; the R filter and the tone generators if software uses them.
 5. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
    move within ~430 ms (emulated) of reset: on a real SS1 that window is
    over a second, so the obio accesses take longer there (their wait

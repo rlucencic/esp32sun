@@ -439,6 +439,12 @@ static void audio_irq(void *ctx, bool on)
     sun4c_irq(ctx, 13, 1, on);
 }
 
+static void audio_sample(void *ctx, int16_t sample)
+{
+    sun4c_t *m = ctx;
+    m->cfg.audio_out(m->cfg.ctx, sample);
+}
+
 static int fdc_drive(void *ctx, int unit)
 {
     const sun4c_t *m = ctx;
@@ -1248,7 +1254,8 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     mk48t02_init(&m->nvram, cfg->nvram, cfg->time_now, cfg->ctx);
     i82072_config_t fdc = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = fdc_irq, .drive_of = fdc_drive };
     i82072_init(&m->fdc, &fdc);
-    const am79c30_config_t audio = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = audio_irq };
+    const am79c30_config_t audio = { .time_hz = m->info->cpu_hz, .ctx = m, .irq = audio_irq,
+                                     .sample_out = cfg->audio_out ? audio_sample : NULL };
     am79c30_init(&m->audio, &audio);
     const ncr53c90_config_t esp = { .clock_hz = SUN4C_ESP_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = esp_irq,
                                     .dma_to_memory = esp_dma_to_memory, .dma_from_memory = esp_dma_from_memory };

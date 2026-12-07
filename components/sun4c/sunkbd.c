@@ -187,9 +187,13 @@ void sunmouse_input(sunmouse_t *ms, int dx, int dy, uint8_t buttons)
     ms->pending = ms->dx || ms->dy || ms->buttons != ms->sent_buttons;
 }
 
+/* A move's byte, at most 120 left or down: -121 to -128 are 0x80-0x87, a
+ * packet's first byte (IRIX's X server takes such a byte for a new packet's
+ * start and loses the moves: seen on esp32sgi's mouse, the same protocol;
+ * ours, 2026-12-07) */
 static int8_t take(int *v)
 {
-    int n = *v < -127 ? -127 : *v > 127 ? 127 : *v;
+    int n = *v < -120 ? -120 : *v > 127 ? 127 : *v;
     *v -= n;
     return (int8_t)n;
 }

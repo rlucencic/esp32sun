@@ -1977,10 +1977,10 @@ static void kbd_tests(void)
     sunmouse_input(&ms, 0, 0, 4 | 2);
     check(sunmouse_send(&ms) && kb_got("\x84\x00\x00\x00\x00", 5), "mouse: middle and right (0x84)");
     sunmouse_input(&ms, -300, 0, 0);
-    check(sunmouse_send(&ms) && s_kb_n == 5 && s_kb[0] == 0x87 && (int8_t)s_kb[1] == -127 && (int8_t)s_kb[3] == -127,
-          "mouse: 300 left: two clamped halves first");
+    check(sunmouse_send(&ms) && s_kb_n == 5 && s_kb[0] == 0x87 && (int8_t)s_kb[1] == -120 && (int8_t)s_kb[3] == -120,
+          "mouse: 300 left: two clamped halves first (-120: -121 to -128 would read as a packet's start)");
     s_kb_n = 0;
-    check(sunmouse_send(&ms) && s_kb_n == 5 && (int8_t)s_kb[1] + (int8_t)s_kb[3] == -46, "mouse: the rest next");
+    check(sunmouse_send(&ms) && s_kb_n == 5 && (int8_t)s_kb[1] + (int8_t)s_kb[3] == -60, "mouse: the rest next");
     s_kb_n = 0;
     sunmouse_input(&ms, 7, 7, 1);
     sunmouse_drop(&ms);

@@ -594,7 +594,11 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   Help); Pause is the hosts' Stop-A.
 - The mouse (Mouse Systems' format [NBK ms.c]): 0x80 | the buttons (4 left,
   2 middle, 1 right; pressed 0), dx, dy, dx, dy (signed, y up; the second
-  pair the moves since the first); sent only when something changed.
+  pair the moves since the first); sent only when something changed. A
+  move byte of -121 to -128 is 0x80-0x87, a packet's first byte: IRIX's X
+  server loses the packet on it (esp32sgi, the same format, 2026-12-07);
+  the emulator sends at most 120 left or down a byte (ours: SunOS's `ms`
+  wasn't checked for it).
 - **SunOS finds the mouse's speed by its garbage** [S414, its `ms` module]:
   `mouseconfig()` links zs1's channel B with `ms` pushed under consms
   (/dev/mouse, major 13) at boot; msopen starts at B9600 with a probe on and

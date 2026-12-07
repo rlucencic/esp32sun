@@ -14,7 +14,8 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    screen as the mouse (touchpad), SunView's speed there (the console's
    scroll writes the whole 128 KB through the slow path), the PSRAM left
    with the framebuffer's 130 KB (the cgthree's 1 MB: allocated when it's
-   chosen). Then the Type 4's bell and click (with sound, 4).
+   chosen). The Type 4's bell and click: done on the PC (2026-12-07,
+   `sunkbd_sound()` mixed into the sound; built for the Tab5).
 2. The drives on the Tab5, what's left (the installed SunOS 4.1.4 booted
    from the SD card to root's login on 2026-12-05, docs/sunos-install.md;
    the machine 73 KB, in internal RAM; the disk's free space and SunOS's
@@ -30,8 +31,9 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    SunOS 4.1.4 playing a mu-law tone (1000 Hz, then 440 Hz) from a raw
    diskette into /dev/audio comes out at those frequencies, whole, no
    gaps, at SunOS's +11.5 dB. On the Tab5: built (the speaker task reads a
-   ring in PSRAM), not tried on the board. Left: the Type 4's bell and
-   click; the R filter and the tone generators if software uses them.
+   ring in PSRAM), not tried on the board. The Type 4's bell and clicks
+   in it too (2026-12-07). Left: the R filter and the tone generators if
+   software uses them.
 5. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
    move within ~430 ms (emulated) of reset: on a real SS1 that window is
    over a second, so the obio accesses take longer there (their wait

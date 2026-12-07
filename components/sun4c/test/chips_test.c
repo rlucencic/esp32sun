@@ -28,6 +28,7 @@
  *   build/chips_test
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "am7990.h"
 #include "am79c30.h"
@@ -1867,6 +1868,59 @@ static bool kb_got(const char *bytes, int n)
     return ok;
 }
 
+/* The beeper (sunkbd_sound()): crossings and level of n samples */
+static void kbd_sound_tests(void)
+{
+    sunkbd_t k;
+    const sunkbd_config_t cfg = { .send = kb_send };
+    sunkbd_init(&k, &cfg);
+    sunkbd_voice_t v = { 0 };
+    static int16_t buf[800];
+    memset(buf, 0, sizeof(buf));
+    sunkbd_sound(&k, &v, buf, 800, 8000);
+    bool quiet = true;
+    for (int i = 0; i < 800; i++) {
+        quiet = quiet && buf[i] == 0;
+    }
+    check(quiet, "beeper: silent with the bell off and no clicks");
+    sunkbd_command(&k, 0x02);                           /* bell on */
+    sunkbd_sound(&k, &v, buf, 800, 8000);
+    int crossings = 0, peak = 0;
+    for (int i = 1; i < 800; i++) {
+        crossings += (buf[i] < 0) != (buf[i - 1] < 0);
+        peak = abs(buf[i]) > peak ? abs(buf[i]) : peak;
+    }
+    check(crossings >= 410 && crossings <= 424 && peak == SUNKBD_BEEP_LEVEL, "beeper: the bell ~2083 Hz for 0.1 s");
+    sunkbd_command(&k, 0x03);                           /* bell off */
+    memset(buf, 0, sizeof(buf));
+    sunkbd_sound(&k, &v, buf, 800, 8000);
+    quiet = true;
+    for (int i = 0; i < 800; i++) {
+        quiet = quiet && buf[i] == 0;
+    }
+    check(quiet, "beeper: the bell off: silent");
+    sunkbd_command(&k, 0x0A);                           /* click on, a key */
+    sunkbd_key(&k, 77, true);
+    sunkbd_key(&k, 77, false);
+    sunkbd_sound(&k, &v, buf, 800, 8000);
+    int loud = 0;
+    for (int i = 0; i < 800; i++) {
+        loud += buf[i] != 0;
+    }
+    check(k.clicks == 1 && loud == 16 && buf[0] != 0 && buf[16] == 0, "beeper: a click: 2 ms of the tone");
+    sunkbd_command(&k, 0x0B);                           /* click off, a key: no click */
+    sunkbd_key(&k, 77, true);
+    sunkbd_key(&k, 77, false);
+    memset(buf, 0, sizeof(buf));
+    sunkbd_sound(&k, &v, buf, 800, 8000);
+    quiet = true;
+    for (int i = 0; i < 800; i++) {
+        quiet = quiet && buf[i] == 0;
+    }
+    check(k.clicks == 1 && quiet, "beeper: clicks off: a key makes no click");
+    s_kb_n = 0;                                         /* (the keys' bytes: not the next test's) */
+}
+
 static void kbd_tests(void)
 {
     sunkbd_t k;
@@ -1947,6 +2001,7 @@ int main(void)
     sunos_tests();
     lance_tests();
     lance_wire_tests();
+    kbd_sound_tests();
     fb_tests();
     cg3_tests();
     kbd_tests();

@@ -578,8 +578,15 @@ SBus 3, 2 SBus 2, 1 software and SBus 1.
   L1 (Stop, 1) with A (77): the abort, in the PROM and SunOS. With it the
   PROM says "Keyboard Present" and takes its input from it.
 - Emulated (`sunkbd.c`): all of the above; a reset answers 0xFF 4, the keys
-  held, 0x7F (none held) at once; the LED byte, bell and click kept (no
-  sound yet); unknown commands ignored. HID usages to stations: the arrows
+  held, 0x7F (none held) at once; the LED byte kept; unknown commands
+  ignored. The beeper (2026-12-07, `sunkbd_sound()`): a square wave of
+  ~2083 Hz while the bell is on (a period of 480 us, MAME's Sun keyboard's
+  beeper: not checked against a Type 4), a 2 ms burst of it for each key
+  pressed while clicks are on; mixed into the hosts' sound. SunOS 4.1.4's
+  console bell (a BEL written to the bwtwo's console) rings it ~100 ms;
+  the PROM 2.9 turns clicks on at reset with `keyboard-click?` true
+  (default false), and each key at `ok` then clicks (checked in sdlsun,
+  2026-12-07). SunOS's `kbd -c on` isn't in the Mini install. HID usages to stations: the arrows
   as the Type 4's keypad R8/R10/R12/R14, Home/PgUp/End/PgDn R7/R9/R13/R15,
   Insert the keypad's 0, the GUI keys the diamonds (Meta), right Alt
   Alt Graph, Application Compose, HID's Stop/Again/Menu/Undo/Select/Copy/

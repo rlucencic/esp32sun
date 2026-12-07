@@ -48,7 +48,22 @@ typedef struct {
     bool bell, click;
     bool led_next;                  /* the next byte from the machine is the LEDs' */
     uint32_t commands;              /* bytes the machine sent (a reset among them: the PROM, SunOS) */
+    uint32_t clicks;                /* keys pressed while clicks were on (the host sounds them) */
 } sunkbd_t;
+
+/* The keyboard's beeper for a host with sound: sunkbd_sound() adds into n
+ * samples at `rate` a square wave of ~2 kHz while the bell is on (a period
+ * of 480 us: MAME's Sun keyboard's beeper, not checked against a Type 4)
+ * and a 2 ms burst of it for each click since the last call. A voice per
+ * host, zeroed at start */
+typedef struct {
+    uint32_t phase;                 /* the square wave's, 1/65536 of a period */
+    uint32_t clicks;                /* the keyboard's clicks sounded */
+    int click_left;                 /* samples of the click under way */
+} sunkbd_voice_t;
+#define SUNKBD_BEEP_HZ      2083
+#define SUNKBD_BEEP_LEVEL   6000    /* the square wave's amplitude (of 32767) */
+void sunkbd_sound(const sunkbd_t *k, sunkbd_voice_t *v, int16_t *buf, int n, int rate);
 
 void sunkbd_init(sunkbd_t *k, const sunkbd_config_t *cfg);
 /* A byte from the machine (its SCC sent it) */

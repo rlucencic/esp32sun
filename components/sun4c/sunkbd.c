@@ -88,6 +88,9 @@ void sunkbd_key(sunkbd_t *k, int key, bool down)
     if (down && !held) {
         k->held[key >> 3] |= bit;
         send(k, (uint8_t)key);
+        if (k->click) {
+            k->clicks++;
+        }
     } else if (!down && held) {
         k->held[key >> 3] &= (uint8_t)~bit;
         send(k, (uint8_t)(key | 0x80));
@@ -233,4 +236,25 @@ void sunmouse_drop(sunmouse_t *ms)
     ms->dx = ms->dy = 0;
     ms->sent_buttons = ms->buttons;
     ms->pending = false;
+}
+
+void sunkbd_sound(const sunkbd_t *k, sunkbd_voice_t *v, int16_t *buf, int n, int rate)
+{
+    if (k->clicks != v->clicks) {
+        v->click_left = rate / 500;                     /* (2 ms; clicks closer together run as one) */
+        v->clicks = k->clicks;
+    }
+    if (!k->bell && v->click_left <= 0) {
+        return;
+    }
+    uint32_t step = (uint32_t)(((uint64_t)SUNKBD_BEEP_HZ << 16) / (uint32_t)rate);
+    for (int i = 0; i < n; i++) {
+        if (!k->bell && v->click_left <= 0) {
+            break;
+        }
+        int s = buf[i] + ((v->phase & 0x8000) ? -SUNKBD_BEEP_LEVEL : SUNKBD_BEEP_LEVEL);
+        buf[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        v->phase += step;
+        v->click_left--;
+    }
 }

@@ -93,7 +93,7 @@ typedef struct {
     uint8_t sc_eot;                 /* the last format's SC or read/write's EOT (DUMPREG) */
     uint8_t pcn[4];                 /* present cylinder numbers */
     /* seeks: one at a time per unit, overlapped across units */
-    struct {
+    struct i82072_seek {
         bool busy;
         int target;                 /* cylinder to reach; -1: recalibrate */
         int steps_left;             /* relative seek / recalibrate pulse budget */

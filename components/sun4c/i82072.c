@@ -316,7 +316,7 @@ static void seek_end(i82072_t *c, int unit, uint8_t st0)
 
 static void seek_step(i82072_t *c, int unit)
 {
-    typeof(c->seek[0]) *s = &c->seek[unit];
+    struct i82072_seek *s = &c->seek[unit];
     int dv = drv(c, unit);
     bool drive = dv >= 0;
     if (s->target < 0) {                        /* recalibrate: until track 0, at most 256 pulses */

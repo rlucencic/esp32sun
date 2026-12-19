@@ -178,7 +178,8 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    message that the machine isn't emulated yet; the same on the Pi 5 (built
    with its GCC 15 through `../sdlemu/tools/pi.sh sdlsun build`, no
    warnings). In sdlemu's build matrix and smoke test since 2026-12-05.
-   Left: a Mac build, a debugger hook (with the CPU).
+   Built on macOS by its job too; sdlsun's smoke test passed on the Mac
+   (2026-12-19). Left: a debugger hook (with the CPU).
 
 2. **The CPU** (`components/sparc`). Done 2026-12-04: the MB86901's
    integer unit (SPARC V7: 7 windows, PSR impl 0 ver 0; V8's multiply,
@@ -346,6 +347,7 @@ Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
 
 ## Known limitations
 
-- Windows: sdlemu builds on Linux and macOS only (WSL 2 meanwhile).
+- Windows: built with Visual Studio's compiler (x64 and ARM64) and started without ROMs by
+  sdlemu's build check since 2026-12-18; not yet run there by hand.
 - The firmware and SunOS are Sun's, never released: not in git; where the
   copies used here came from is in the README.

@@ -281,3 +281,7 @@ int sun4c_peek_phys(const sun4c_t *m, uint32_t pa);
  * state, from the EPROM: -1 where nothing is
  */
 int sun4c_peek(const sun4c_t *m, uint32_t va, bool fetch);
+/* Write a byte to RAM through the MMU without side effects (no modified
+ * bit set; ROM, I/O and unmapped pages are left alone)
+ */
+void sun4c_poke(sun4c_t *m, uint32_t va, uint8_t v);

@@ -1377,3 +1377,19 @@ int sun4c_peek(const sun4c_t *m, uint32_t va, bool fetch)
         return -1;
     }
 }
+
+void sun4c_poke(sun4c_t *m, uint32_t va, uint8_t v)
+{
+    if (boot_state(m)) {
+        return;
+    }
+    const uint32_t *e = sun4c_mmu_pte(&m->mmu, va);
+    if (!e || !(*e & SUN4C_PTE_V) || SUN4C_PTE_TYPE(*e) != 0) {
+        return;
+    }
+    bool hole;
+    uint8_t *p = ram_at(m, (*e & SUN4C_PTE_PFN) << 12 | (va & 0xFFF), &hole);
+    if (p) {
+        *p = v;
+    }
+}

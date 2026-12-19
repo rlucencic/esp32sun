@@ -110,6 +110,9 @@ typedef struct sparc {
     uint64_t traps;                     /* traps taken (error mode's included) */
     /* A hook before each instruction (NULL: none): traces, breakpoints */
     void (*hook)(struct sparc *s);
+    /* The debugger (emudbg.h): NULL without one */
+    void *dbg;
+    const uint8_t *dbg_map;
 } sparc_t;
 
 void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus);

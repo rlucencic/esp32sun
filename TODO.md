@@ -377,7 +377,9 @@ Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
     modes, Slavio intctl / `SYSINT_SBUS5` -> IRL 9 / master mask / soft IRQs,
     and IOMMU DVMA translation; `srmmu_test` 32/32).
   Left for `sun4m`:
-  - Optional CS4231 (`SUNW,DBRIe` / `SUNW,CS4231`) audio for Solaris 2.6.
+  - Optional DBRI (`SUNW,DBRIe` + CS4215 codec + FCode PROM, probed by
+    `SS20-225.ROM` as `U1101`) audio for Solaris 2.6 (Type 4 keyboard bell
+    and clicks already work in `sdlsun`).
 
 ## Known limitations
 

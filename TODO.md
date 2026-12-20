@@ -351,8 +351,30 @@ Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
 - **SPARCstation 2** (`SUN4C_SS2`, Sun 4/75, Cypress CY7C601 at 40 MHz,
   8 register windows, Weitek 3170 FPU, 16 MMU contexts / 256 PMEGs on
   desktop builds, 256 KB `SS2-29.ROM` CRC-32 `0xD04132B3`, IDPROM `0x55`):
-  added 2026-12-20; passes all 16-context & 256-PMEG POST tests, SBus
-  probe, and prints the SPARCstation 2 ROM Rev. 2.9 banner.
+  done 2026-12-20; passes all POST tests (16-context / 256-PMEG MMU,
+  Level 14 counter, cache tag `0x03F8FFFC`, write-buffer async timeout
+  `ASER 0x120` + IRL 15, SBus probe), hardware cache flush ASIs
+  (`0x05`–`0x07`, `0x0F`), and boots SunOS 4.1.4 (`SUNW,Sun 4/75`, `sd0a`,
+  `le0`).
+- **SPARCstation 20** (`components/sun4m`, desktop-only, Sun 4m "Kodiak",
+  TI TMS390Z50 SuperSPARC at 50 MHz SPARC v8, 3-level 36-bit SRMMU
+  [`srmmu.c`, 32/32 `srmmu_test`], EMC, IOMMU, SX stub, Slavio OBIO
+  [dual Z8530 SCCs, 8 KB MK48T08 NVRAM/RTC/IDPROM `0x72`, Slavio
+  counters/timers with CPU0 L14 user-timer mode, Slavio intctl with
+  per-CPU soft/HW pending and `SYSINT_SBUS5` → IRL 9, 82077 floppy,
+  sysctl], SBus slot F onboard DMA2 + LEDMA + ESP + LANCE, `cgthree` in
+  SBus slot 3, 512 KB `SS20-225.ROM` OpenBoot 2.25): added 2026-12-20;
+  boots Solaris 2.6 5/98 Desktop SPARC (`solaris-2.6-sparc.iso`) all the
+  way to the graphical OpenWindows installer (`Select Language and
+  Locale`) on 1152×900 8-bit `cgthree`.
+  Left for `sun4m`:
+  - Install Solaris 2.6 to a virtual SCSI disk image and verify `boot disk`
+    to CDE/OpenWindows.
+  - Verify `le0` / `usernet` networking under Solaris 2.6.
+  - Optional CS4231 (`SUNW,DBRIe` / `SUNW,CS4231`) audio for Solaris 2.6.
+  - Add `sun4m` machine unit tests (Slavio timer modes, SBus IRQ routing,
+    IOMMU DVMA) and fix the initial `Incorrect configuration checksum`
+    message on freshly created `ss20-nvram.bin`.
 
 ## Known limitations
 

@@ -347,51 +347,12 @@ static void mouse_send(void *ctx, uint8_t byte)
     z8530_receive(&m->scc[0], Z8530_B, byte, sparc_clk(&m->cpu));
 }
 
-/* The mouse channel's receive speed (bits a second) from its registers:
- * the baud rate generator from PCLK over the clock mode; 0 for any other
- * clock (Zilog's SCC manual: BRG out = clock / (2 (TC + 2)))
- */
-static uint32_t mouse_line_bps(const sun4c_t *m)
-{
-    const z8530_channel_t *c = &m->scc[0].ch[Z8530_B];
-    static const uint8_t mult[4] = { 1, 16, 32, 64 };
-    if ((c->wr[11] & 0x60) != 0x40 || (c->wr[14] & 0x03) != 0x03) {
-        return 0;
-    }
-    uint32_t tc = (uint32_t)c->wr[13] << 8 | c->wr[12];
-    return m->scc[0].cfg.pclk / (2 * (tc + 2)) / mult[c->wr[4] >> 6];
-}
+#include "sunmouse_scc.h"
 
 static void mouse_pump(sun4c_t *m)
 {
-    const z8530_channel_t *c = &m->scc[0].ch[Z8530_B];
-    if (!m->mouse.pending || m->mouse_break_end) {
-        return;
-    }
-    if (!(c->wr[3] & 0x01)) {
-        sunmouse_drop(&m->mouse);
-    } else if (c->rx_head == c->rx_tail) {
-        uint32_t bps = mouse_line_bps(m);
-        if (bps >= SUNMOUSE_BPS * 95 / 100 && bps <= SUNMOUSE_BPS * 105 / 100) {
-            sunmouse_send(&m->mouse);
-        } else {
-            /* the mouse's 1200 baud on a line at another speed: garbage. A
-             * faster receiver assembles a character from a lone zero bit
-             * (0xF8 at 4800: a start bit and three zeros) and sees the
-             * longer runs of zeros as breaks: a character, then a break to
-             * the packet's end (its 50 bits). SunOS's ms module counts such
-             * characters and steps its speed (9600, 4800, 1200) on a break */
-            uint64_t now = sparc_clk(&m->cpu);
-            uint32_t char_clocks = m->info->cpu_hz / (bps ? bps : SUNMOUSE_BPS) * 10;
-            sunmouse_garble(&m->mouse);
-            z8530_receive(&m->scc[0], Z8530_B, 0xF8, now);
-            m->mouse_break_at = now + 2 * (uint64_t)char_clocks;
-            m->mouse_break_end = now + (uint64_t)m->info->cpu_hz * 50 / SUNMOUSE_BPS;
-            if (m->mouse_break_end <= m->mouse_break_at) {
-                m->mouse_break_end = m->mouse_break_at + char_clocks;
-            }
-        }
-    }
+    sunmouse_pump(&m->mouse, &m->scc[0], sparc_clk(&m->cpu), m->info->cpu_hz,
+                  &m->mouse_break_at, &m->mouse_break_end);
 }
 
 void sun4c_key(sun4c_t *m, int key, bool down)

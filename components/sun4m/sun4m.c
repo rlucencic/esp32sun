@@ -153,6 +153,10 @@ static void plan_events(sun4m_t *m)
     if (l < t) { t = l; }
     uint64_t v = sbusfb_next_event(&m->fb);
     if (v < t) { t = v; }
+    if (m->mouse_break_end) {
+        uint64_t b = m->mouse_break_at ? m->mouse_break_at : m->mouse_break_end;
+        t = b < t ? b : t;
+    }
     m->next_event = t;
 }
 
@@ -178,6 +182,14 @@ static void kbd_flush(sun4m_t *m)
     }
 }
 
+#include "sunmouse_scc.h"
+
+static void mouse_pump(sun4m_t *m)
+{
+    sunmouse_pump(&m->mouse, &m->scc[0], sparc_clk(&m->cpu), SUN4M_CPU_HZ,
+                  &m->mouse_break_at, &m->mouse_break_end);
+}
+
 static void events(sun4m_t *m)
 {
     uint64_t now = sparc_clk(&m->cpu);
@@ -199,7 +211,16 @@ static void events(sun4m_t *m)
         sbusfb_sync(&m->fb, now);
     }
     if (m->kbd_present) {
+        if (m->mouse_break_at && now >= m->mouse_break_at) {
+            m->mouse_break_at = 0;
+            z8530_set_lines(&m->scc[0], Z8530_B, true, true, true, now);
+        }
+        if (m->mouse_break_end && !m->mouse_break_at && now >= m->mouse_break_end) {
+            m->mouse_break_end = 0;
+            z8530_set_lines(&m->scc[0], Z8530_B, true, true, false, now);
+        }
         kbd_flush(m);
+        mouse_pump(m);
     }
     bool changed = false;
     for (int i = 0; i < 2; i++) {
@@ -316,7 +337,7 @@ void sun4m_nvram_new(uint8_t nvram[SUN4M_NVRAM_BYTES], const uint8_t ether[6], u
     nvram[0x0769] = 0x08; memcpy(nvram + 0x076A, "keyboard", 8);
     nvram[0x078B] = 0x06; memcpy(nvram + 0x078C, "screen", 6);
     nvram[0x07AD] = 0xFF;
-    uint8_t sum = 0x1D;
+    uint8_t sum = 0xB7;
     for (int i = 1; i < 0x0800; i++) {
         sum ^= nvram[i];
     }
@@ -1309,6 +1330,7 @@ static void do_reset(sun4m_t *m, uint32_t reason)
     z8530_set_lines(&m->scc[0], Z8530_B, true, true, false, now);
     z8530_set_lines(&m->scc[1], Z8530_A, true, true, false, now);
     z8530_set_lines(&m->scc[1], Z8530_B, true, true, false, now);
+    m->mouse_break_at = m->mouse_break_end = 0;
     m->scc_irq_mask = 0;
     m->fdc_dor = 0;
     i82072_reset(&m->fdc, now);
@@ -1384,7 +1406,7 @@ void sun4m_mouse(sun4m_t *m, int dx, int dy, uint8_t buttons)
 {
     if (m->kbd_present) {
         sunmouse_input(&m->mouse, dx, dy, buttons);
-        sunmouse_send(&m->mouse);
+        mouse_pump(m);
         plan_events(m);
     }
 }

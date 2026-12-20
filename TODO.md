@@ -367,14 +367,17 @@ Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
   boots Solaris 2.6 5/98 Desktop SPARC (`solaris-2.6-sparc.iso`) all the
   way to the graphical OpenWindows installer (`Select Language and
   Locale`) on 1152×900 8-bit `cgthree`.
+  Done 2026-12-20:
+  - Installed Solaris 2.6 to `SOLARIS26.img`, verified cold `boot disk` to
+    CDE/OpenWindows, `le0` / `usernet` networking, mouse, and debugger.
+  - Fixed the initial `Incorrect configuration checksum` on freshly created
+    `ss20-nvram.bin` (OpenBoot 2.25 XOR seed `0xB7` in `sun4m_nvram_new()`).
+  - Added `sun4m` unit tests (`components/sun4m/test/sun4m_test.c` +
+    `Makefile`: 22/22 checks covering NVRAM checksum, Slavio L10/L14/user-timer
+    modes, Slavio intctl / `SYSINT_SBUS5` -> IRL 9 / master mask / soft IRQs,
+    and IOMMU DVMA translation; `srmmu_test` 32/32).
   Left for `sun4m`:
-  - Install Solaris 2.6 to a virtual SCSI disk image and verify `boot disk`
-    to CDE/OpenWindows.
-  - Verify `le0` / `usernet` networking under Solaris 2.6.
   - Optional CS4231 (`SUNW,DBRIe` / `SUNW,CS4231`) audio for Solaris 2.6.
-  - Add `sun4m` machine unit tests (Slavio timer modes, SBus IRQ routing,
-    IOMMU DVMA) and fix the initial `Incorrect configuration checksum`
-    message on freshly created `ss20-nvram.bin`.
 
 ## Known limitations
 

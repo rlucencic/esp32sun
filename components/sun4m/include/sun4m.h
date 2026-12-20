@@ -136,6 +136,7 @@ typedef struct {
     sbusfb_t fb;
     sunkbd_t kbd;
     sunmouse_t mouse;
+    uint64_t mouse_break_at, mouse_break_end;
     bool kbd_present;
     uint8_t kbd_out[16];
     uint8_t kbd_head, kbd_tail;

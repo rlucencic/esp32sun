@@ -11,11 +11,11 @@
 #define COUNT_WRAP      (1u << 21)
 
 /* Slavio System Interrupt bits (0xF_1410_0000) */
+#define SYSINT_SBUS5    (1u << 11)  /* IRL 9:  SBus level 5 (cgthree/bwtwo) */
 #define SYSINT_SERIAL   (1u << 15)  /* IRL 12: Z8530 SCCs */
 #define SYSINT_ETHER    (1u << 16)  /* IRL 6:  Am7990 LANCE */
 #define SYSINT_SCSI     (1u << 18)  /* IRL 4:  NCR53C90 ESP */
 #define SYSINT_TIMER10  (1u << 19)  /* IRL 10: System Counter */
-#define SYSINT_VIDEO    (1u << 20)  /* IRL 5:  SBus framebuffer */
 #define SYSINT_FLOPPY   (1u << 22)  /* IRL 11: Floppy */
 #define SYSINT_MASTER   0x80000000u /* Master interrupt disable */
 
@@ -86,12 +86,12 @@ static void update_irl(sun4m_t *m)
         uint32_t active = m->sys_int_pend & ~m->sys_int_mask;
 
         if (active & SYSINT_SCSI)    { hw_mask |= 1u << 4; }
-        if (active & SYSINT_VIDEO)   { hw_mask |= 1u << 5; }
         if (active & SYSINT_ETHER)   { hw_mask |= 1u << 6; }
+        if (active & SYSINT_SBUS5)   { hw_mask |= 1u << 9; }
         if (active & SYSINT_TIMER10) { hw_mask |= 1u << 10; }
         if (active & SYSINT_FLOPPY)  { hw_mask |= 1u << 11; }
         if (active & SYSINT_SERIAL)  { hw_mask |= 1u << 12; }
-        if (m->counter[1].reached && !(m->sys_int_mask & (1u << 29))) {
+        if (m->counter[1].reached && !(m->timer_cfg & 1u) && !(m->sys_int_mask & (1u << 29))) {
             hw_mask |= 1u << 14;
         }
         irl_mask = hw_mask;
@@ -207,13 +207,15 @@ static void events(sun4m_t *m)
         while (now >= c->next) {
             c->base_clk = c->next;
             c->base_val = c->limit ? 1 : 0;
-            c->reached = true;
             if (i == 0) {
+                c->reached = true;
                 m->sys_int_pend |= SYSINT_TIMER10;
-            } else {
+                changed = true;
+            } else if (!(m->timer_cfg & 1u)) {
+                c->reached = true;
                 m->cpu_int_pend |= (1u << 14);
+                changed = true;
             }
-            changed = true;
             counter_plan(m, c);
         }
     }
@@ -294,28 +296,31 @@ static void nvram_write8(sun4m_t *m, uint32_t off, uint8_t v)
 void sun4m_nvram_new(uint8_t nvram[SUN4M_NVRAM_BYTES], const uint8_t ether[6], uint32_t date, uint32_t serial)
 {
     memset(nvram, 0, SUN4M_NVRAM_BYTES);
-    /* OpenBoot 2.x NVRAM config sits at 0x1800..0x1FD7 (diag-switch? = false) */
-    uint8_t *obp = nvram + 0x1800;
-    obp[0x029A] = 0xFF; /* sunmon-compat? = false */
-    obp[0x029E] = 0x07;
-    obp[0x029F] = 0x22; /* screen-#rows = 34 */
-    obp[0x02A0] = 0x50; /* screen-#columns = 80 */
-    obp[0x02A3] = 0xFF; /* auto-boot? = true */
-    obp[0x02A4] = 0x04; memcpy(obp + 0x02A5, "disk", 4);
-    obp[0x0328] = 0x03; memcpy(obp + 0x0329, "net", 3);
-    obp[0x03AD] = 0x0C; memcpy(obp + 0x03AE, "9600,8,n,1,-", 12);
-    obp[0x03BF] = 0x0C; memcpy(obp + 0x03C0, "9600,8,n,1,-", 12);
-    obp[0x03D1] = 0xFF;
-    obp[0x03D3] = 0xFF;
-    obp[0x055B] = 0x04; memcpy(obp + 0x055C, "0123", 4);
-    obp[0x0565] = 0x08; memcpy(obp + 0x0566, "keyboard", 8);
-    obp[0x0587] = 0x06; memcpy(obp + 0x0588, "screen", 6);
-    obp[0x05AC] = 0x01;
-    uint8_t sum = 0x5F;
-    for (int i = 1; i < 0x07D8; i++) {
-        sum ^= obp[i];
+    /* OpenBoot 2.25 NVRAM config sits at 0x0000..0x07FF (diag-switch? at 0x0003 = false) */
+    nvram[0x000F] = 0x80;
+    nvram[0x0010] = 0xFF;
+    nvram[0x0011] = 0xFF;
+    nvram[0x0012] = 0xFF; /* auto-boot? = true */
+    nvram[0x029F] = 0x08; memcpy(nvram + 0x02A0, "disk net", 8);
+    nvram[0x0423] = 0x03; memcpy(nvram + 0x0424, "net", 3);
+    nvram[0x05A8] = 0xFF;
+    nvram[0x05A9] = 0x05; memcpy(nvram + 0x05AA, "f0123", 5);
+    nvram[0x05B3] = 0x07;
+    nvram[0x05B7] = 0x01;
+    nvram[0x05B8] = 0x22; /* screen-#rows = 34 */
+    nvram[0x05B9] = 0x50; /* screen-#columns = 80 */
+    nvram[0x05BC] = 0x0C; memcpy(nvram + 0x05BD, "9600,8,n,1,-", 12);
+    nvram[0x05CE] = 0x0C; memcpy(nvram + 0x05CF, "9600,8,n,1,-", 12);
+    nvram[0x05E0] = 0xFF;
+    nvram[0x05E2] = 0xFF;
+    nvram[0x0769] = 0x08; memcpy(nvram + 0x076A, "keyboard", 8);
+    nvram[0x078B] = 0x06; memcpy(nvram + 0x078C, "screen", 6);
+    nvram[0x07AD] = 0xFF;
+    uint8_t sum = 0x1D;
+    for (int i = 1; i < 0x0800; i++) {
+        sum ^= nvram[i];
     }
-    obp[0] = sum;
+    nvram[0] = sum;
     /* MK48T08 IDPROM sits at 0x1FD8 (same 32-byte format as MK48T02's 0x7D8) */
     uint8_t tmp[2048];
     memset(tmp, 0, sizeof(tmp));
@@ -559,7 +564,7 @@ static int fdc_drive(void *ctx, int unit)
 
 static void fb_irq(void *ctx, bool on)
 {
-    sys_irq(ctx, SYSINT_VIDEO, on);
+    sys_irq(ctx, SYSINT_SBUS5, on);
 }
 
 /* ---- 36-bit Physical Address Space ---- */
@@ -664,7 +669,7 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
         return 1; /* empty SBus slot -> timeout */
     }
 
-    /* 0xF_1000_0000..0xF_1FFF_FFFF: Slavio OBIO */
+    /* 0xF_F100_0000..0xF_F1FF_FFFF: Slavio OBIO */
     if (pa >= 0xFF1000000ULL && pa < 0xFF2000000ULL) {
         uint32_t dev = (uint32_t)((pa >> 20) & 0x0Fu);
         uint32_t off = (uint32_t)(pa & 0xFFFFFu);
@@ -875,15 +880,27 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
             uint32_t reg = off & 0x1Cu;
             if (reg == 0x00) {
                 c->limit = (v >> 10) & (COUNT_WRAP - 1);
+                c->reached = false;
+                if (is_sys) {
+                    m->sys_int_pend &= ~SYSINT_TIMER10;
+                } else {
+                    m->cpu_int_pend &= ~(1u << 14);
+                }
                 counter_restart(m, c, 1);
+                update_irl(m);
             } else if (reg == 0x04) {
                 counter_restart(m, c, v >> 10);
             } else if (reg == 0x08) {
                 c->limit = (v >> 10) & (COUNT_WRAP - 1);
                 counter_plan(m, c);
                 soon(m);
-            } else if (reg == 0x10) {
+            } else if (reg == 0x10 && is_sys) {
                 m->timer_cfg = v;
+                if (v & 1u) {
+                    m->counter[1].reached = false;
+                    m->cpu_int_pend &= ~(1u << 14);
+                }
+                update_irl(m);
             }
             return 0;
         }
@@ -1300,6 +1317,7 @@ static void do_reset(sun4m_t *m, uint32_t reason)
     sbusfb_reset(&m->fb, now);
     m->kbd_head = m->kbd_tail = 0;
 
+    m->timer_cfg = 0;
     for (int i = 0; i < 2; i++) {
         m->counter[i] = (sun4m_counter_t){ .limit = 0, .base_clk = now, .base_val = 0 };
         counter_plan(m, &m->counter[i]);

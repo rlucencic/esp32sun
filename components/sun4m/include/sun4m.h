@@ -23,6 +23,7 @@
 #include "am7990.h"
 #include "sbusfb.h"
 #include "sunkbd.h"
+#include "dbri.h"
 
 #define SUN4M_PROM_BYTES    (512u * 1024u)
 #define SUN4M_NVRAM_BYTES   8192u
@@ -49,6 +50,7 @@ typedef struct {
     sbusfb_type_t fb_type;
     uint8_t *fb_ram;
     void (*net_send)(void *ctx, const uint8_t *frame, int len);
+    void (*audio_out)(void *ctx, int16_t sample);
     void *ctx;
 } sun4m_config_t;
 
@@ -134,6 +136,9 @@ typedef struct {
     ncr53c90_t esp;
     am7990_t lance;
     sbusfb_t fb;
+    dbri_t dbri;
+    bool fb_irq_on;
+    bool dbri_irq_on;
     sunkbd_t kbd;
     sunmouse_t mouse;
     uint64_t mouse_break_at, mouse_break_end;

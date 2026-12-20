@@ -376,10 +376,13 @@ Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
     `Makefile`: 22/22 checks covering NVRAM checksum, Slavio L10/L14/user-timer
     modes, Slavio intctl / `SYSINT_SBUS5` -> IRL 9 / master mask / soft IRQs,
     and IOMMU DVMA translation; `srmmu_test` 32/32).
-  Left for `sun4m`:
-  - Optional DBRI (`SUNW,DBRIe` + CS4215 codec + FCode PROM, probed by
-    `SS20-225.ROM` as `U1101`) audio for Solaris 2.6 (Type 4 keyboard bell
-    and clicks already work in `sdlsun`).
+  - Added `SUNW,DBRIe` + CS4215 MMCODEC audio (`components/sun4m/dbri.c`,
+    `include/dbri.h`, `tools/fcode/dbri.fth` -> `fcode_dbri.h`) wired to
+    SBus Slot E (`0xE_E000_0000` PROM / `0xE_E001_0000` regs) and Slot F
+    (`dbri-prom-offset` `0x08000000` / `dbri-regs-offset` `0x08010000`),
+    sharing `SYSINT_SBUS5` -> IRL 9 with `cgthree` and streaming decoded
+    16-bit linear / mu-law / A-law / 8-bit audio to `sdlsun`'s `audio_out`;
+    verified in `sun4m_test` (29/29 checks).
 
 ## Known limitations
 

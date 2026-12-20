@@ -294,11 +294,138 @@ static void test_iommu_dvma(void)
     free(prom);
 }
 
+static int s_audio_count;
+static int16_t s_audio_buf[16];
+
+static void test_audio_cb(void *ctx, int16_t sample)
+{
+    (void)ctx;
+    if (s_audio_count < (int)(sizeof(s_audio_buf) / sizeof(s_audio_buf[0]))) {
+        s_audio_buf[s_audio_count] = sample;
+    }
+    s_audio_count++;
+}
+
+static void test_dbri(void)
+{
+    uint8_t *prom = calloc(1, SUN4M_PROM_BYTES);
+    uint8_t *ram = calloc(1, 16u << 20);
+    uint8_t nvram[SUN4M_NVRAM_BYTES];
+    const uint8_t ether[6] = { 0x08, 0x00, 0x20, 0x11, 0x22, 0x33 };
+    sun4m_nvram_new(nvram, ether, 0x30000000u, 0x123456u);
+
+    /* IOMMU page table at PA 0x00100000; map DVMA 0xFF001000 -> PA 0x00200000 */
+    const uint32_t tbl_pa = 0x00100000u;
+    const uint32_t dvma_pa = 0x00200000u;
+    be32(ram + tbl_pa + 1 * 4, (dvma_pa >> 4) | 0x06u);
+
+    /* Command queue at DVMA 0xFF001000 (PA 0x00200000):
+     *   0x00: IIQ 0xFF001200
+     *   0x08: REX 0x1234
+     *   0x0C: SDP rx pipe 20 (status) -> 0
+     *   0x14: SSP tx pipe 17 -> 0x04000000 (8 kHz, 16-bit linear, mono, CLB=1)
+     *   0x1C: WAIT
+     */
+    be32(ram + dvma_pa + 0x00, 0x30000000u);        /* IIQ */
+    be32(ram + dvma_pa + 0x04, 0xFF001200u);        /* intrq base */
+    be32(ram + dvma_pa + 0x08, 0x40001234u);        /* REX tag=0x1234 */
+    be32(ram + dvma_pa + 0x0C, 0x50000014u);        /* SDP rx pipe 20 */
+    be32(ram + dvma_pa + 0x10, 0xFF001300u);        /* rx desc */
+    be32(ram + dvma_pa + 0x14, 0x80000011u);        /* SSP pipe 17 */
+    be32(ram + dvma_pa + 0x18, 0x04000000u);        /* CS4215 ctrl: 8 kHz, 16-bit linear, CLB=1 */
+    be32(ram + dvma_pa + 0x1C, 0x00000000u);        /* WAIT */
+
+    /* RX status descriptor at DVMA 0xFF001300 -> buffer at DVMA 0xFF001340 */
+    be32(ram + dvma_pa + 0x300, 4u);
+    be32(ram + dvma_pa + 0x304, 0xFF001340u);
+
+    /* TX audio descriptor at DVMA 0xFF001400 -> 4 bytes (two 16-bit PCM samples: +10000, -10000) */
+    be32(ram + dvma_pa + 0x400, 4u);
+    be32(ram + dvma_pa + 0x404, 0xFF001440u);
+    be32(ram + dvma_pa + 0x408, 0u);
+    be32(ram + dvma_pa + 0x40C, 0u);
+    ram[dvma_pa + 0x440] = 0x27; ram[dvma_pa + 0x441] = 0x10; /* +10000 */
+    ram[dvma_pa + 0x442] = 0xD8; ram[dvma_pa + 0x443] = 0xF0; /* -10000 */
+
+    /* Command queue #2 at DVMA 0xFF001040: SDP tx pipe 4 -> 0xFF001400, CDM tx enable, WAIT */
+    be32(ram + dvma_pa + 0x40, 0x50001004u);        /* SDP tx pipe 4 */
+    be32(ram + dvma_pa + 0x44, 0xFF001400u);
+    be32(ram + dvma_pa + 0x48, 0xE0000004u);        /* CDM tx enable */
+    be32(ram + dvma_pa + 0x4C, 0x00000000u);        /* WAIT */
+
+    /* Boot PROM: enable IOMMU, unmask SYSINT_SBUS5 (bit 11) + master (bit 31),
+     * read DBRI FCode PROM magic at 0xE_E000_0000 (ASI 0x2E, 0xE0000000),
+     * enable DBRI global IRQ (REG0=0x08), set Control mode (REG2=0x02), run CMDQP=0xFF001000.
+     */
+    uint32_t off = 0;
+    emit_sta_obio(prom, &off, 0xE0000004u, tbl_pa >> 4);
+    emit_sta_obio(prom, &off, 0xE0000000u, 1u);
+    emit_sta_obio(prom, &off, 0xF1410008u, 0x80000800u);
+    /* Read FCode PROM word 0 at SBus Slot E (0xE_E000_0000) into %g4 */
+    emit_li(prom, &off, 1, 0xE0000000u);
+    emit(prom, &off, insn_lda(4, 1, 0, 0x2E));
+    /* DBRI REG0 (0xE_E001_0000) = STS_G (0x08) */
+    emit_li(prom, &off, 1, 0xE0010000u);
+    emit_li(prom, &off, 2, 0x08u);
+    emit(prom, &off, insn_sta(2, 1, 0, 0x2E));
+    /* DBRI REG2 (0xE_E001_0008) = PIO1_RESET_N (0x02, Control mode) */
+    emit_li(prom, &off, 1, 0xE0010008u);
+    emit_li(prom, &off, 2, 0x02u);
+    emit(prom, &off, insn_sta(2, 1, 0, 0x2E));
+    /* DBRI REG8 (0xE_E001_0020) = 0xFF001000 */
+    emit_li(prom, &off, 1, 0xE0010020u);
+    emit_li(prom, &off, 2, 0xFF001000u);
+    emit(prom, &off, insn_sta(2, 1, 0, 0x2E));
+    emit(prom, &off, insn_ba(0));
+    emit(prom, &off, insn_nop());
+
+    s_audio_count = 0;
+    sun4m_t *m = calloc(1, sizeof(*m));
+    sun4m_config_t cfg = {
+        .ram = ram, .ram_bytes = 16u << 20, .prom = prom, .nvram = nvram,
+        .fb_type = SBUSFB_NONE, .audio_out = test_audio_cb,
+    };
+    sun4m_init(m, &cfg);
+    sun4m_run(m, 500);
+
+    check((sparc_reg(&m->cpu, 4) >> 24) == 0xFDu, "DBRI FCode PROM starts with version1 (0xFD)");
+    check(m->cpu.irl == 9, "DBRI REX raises SYSINT_SBUS5 -> IRL 9");
+    check((rd32(ram + dvma_pa + 0x204) & 0xFFFFu) == 0x1234u, "DBRI intrq word 1 records REX tag 0x1234");
+    check(ram[dvma_pa + 0x340] == 0x80u && ram[dvma_pa + 0x343] == 0x0Du,
+          "CS4215 Control mode echoes CLB (0x80) and revision D (0x0D)");
+
+    /* Switch to Data mode (PIO0=1) and start TX audio pipe 4 via guest stores */
+    off = 0x200;
+    emit_li(prom, &off, 1, 0xE0010008u);
+    emit_li(prom, &off, 2, 0x03u);
+    emit(prom, &off, insn_sta(2, 1, 0, 0x2E));
+    emit_li(prom, &off, 1, 0xE0010020u);
+    emit_li(prom, &off, 2, 0xFF001040u);
+    emit(prom, &off, insn_sta(2, 1, 0, 0x2E));
+    emit(prom, &off, insn_ba(0));
+    emit(prom, &off, insn_nop());
+    m->cpu.pc = 0x00000200u;
+    m->cpu.npc = 0x00000204u;
+    /* Run 300 us (15000 clocks at 50 MHz -> >2 samples at 8 kHz = 125 us/sample) */
+    sun4m_run(m, 15000);
+
+    check(s_audio_count == 2, "DBRI Data mode streams 2 PCM samples at 8 kHz");
+    check(s_audio_buf[0] == 10000 && s_audio_buf[1] == -10000,
+          "DBRI 16-bit big-endian PCM samples match (+10000, -10000)");
+    check((rd32(ram + dvma_pa + 0x40C) & 0x00010000u) != 0,
+          "DBRI marks completed TX descriptor with TDC");
+
+    free(m);
+    free(ram);
+    free(prom);
+}
+
 int main(void)
 {
     test_nvram_checksum();
     test_slavio_timers_and_irqs();
     test_iommu_dvma();
+    test_dbri();
     printf("sun4m_test  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

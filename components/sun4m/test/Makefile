@@ -9,7 +9,7 @@ BUILD   := build
 CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter \
            -I$(SUN4M)/include -I$(SUN4C)/include -I$(SPARC)/include \
            -I$(Z8530)/include -I$(SCSI)/include -I$(AM7990)/include
-SRCS    := $(SUN4M)/sun4m.c $(SUN4M)/srmmu.c \
+SRCS    := $(SUN4M)/sun4m.c $(SUN4M)/srmmu.c $(SUN4M)/dbri.c \
            $(AM7990)/am7990.c $(SUN4C)/am79c30.c $(SUN4C)/i82072.c \
            $(SUN4C)/mk48t02.c $(SUN4C)/ncr53c90.c $(SUN4C)/s4dma.c \
            $(SUN4C)/sbusfb.c $(SUN4C)/sunkbd.c \

@@ -6,6 +6,7 @@
 #include <time.h>
 #include "sun4m.h"
 #include "mk48t02.h"
+#include "fcode_dbri.h"
 
 #define SUN4M_ESP_HZ    25000000u
 #define COUNT_WRAP      (1u << 21)
@@ -153,6 +154,8 @@ static void plan_events(sun4m_t *m)
     if (l < t) { t = l; }
     uint64_t v = sbusfb_next_event(&m->fb);
     if (v < t) { t = v; }
+    uint64_t a = dbri_next_event(&m->dbri);
+    if (a < t) { t = a; }
     if (m->mouse_break_end) {
         uint64_t b = m->mouse_break_at ? m->mouse_break_at : m->mouse_break_end;
         t = b < t ? b : t;
@@ -209,6 +212,9 @@ static void events(sun4m_t *m)
     }
     if (sbusfb_next_event(&m->fb) <= now) {
         sbusfb_sync(&m->fb, now);
+    }
+    if (dbri_next_event(&m->dbri) <= now) {
+        dbri_sync(&m->dbri, now);
     }
     if (m->kbd_present) {
         if (m->mouse_break_at && now >= m->mouse_break_at) {
@@ -585,7 +591,67 @@ static int fdc_drive(void *ctx, int unit)
 
 static void fb_irq(void *ctx, bool on)
 {
-    sys_irq(ctx, SYSINT_SBUS5, on);
+    sun4m_t *m = ctx;
+    m->fb_irq_on = on;
+    sys_irq(m, SYSINT_SBUS5, m->fb_irq_on || m->dbri_irq_on);
+}
+
+static uint32_t dbri_dvma_read32(void *ctx, uint32_t addr)
+{
+    uint32_t w = 0;
+    dvma_read(ctx, addr, &w);
+    return w;
+}
+
+static void dbri_dvma_write32(void *ctx, uint32_t addr, uint32_t val)
+{
+    dvma_write(ctx, addr, 4, val);
+}
+
+static uint8_t dbri_dvma_read8(void *ctx, uint32_t addr)
+{
+    sun4m_t *m = ctx;
+    uint64_t pa;
+    if (!iommu_translate(m, addr, &pa) || pa >= m->cfg.ram_bytes) {
+        return 0;
+    }
+    return m->cfg.ram[pa];
+}
+
+static void dbri_dvma_write8(void *ctx, uint32_t addr, uint8_t val)
+{
+    sun4m_t *m = ctx;
+    uint64_t pa;
+    if (!iommu_translate(m, addr, &pa) || pa >= m->cfg.ram_bytes) {
+        return;
+    }
+    m->cfg.ram[pa] = val;
+}
+
+static void dbri_irq(void *ctx, bool on)
+{
+    sun4m_t *m = ctx;
+    m->dbri_irq_on = on;
+    sys_irq(m, SYSINT_SBUS5, m->fb_irq_on || m->dbri_irq_on);
+}
+
+static void dbri_audio_out(void *ctx, int16_t sample)
+{
+    sun4m_t *m = ctx;
+    if (m->cfg.audio_out) {
+        m->cfg.audio_out(m->cfg.ctx, sample);
+    }
+}
+
+static uint32_t dbri_prom_read(uint32_t off, int size)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < size; i++) {
+        uint32_t pos = off + (uint32_t)i;
+        uint8_t b = pos < sizeof(fcode_dbri) ? fcode_dbri[pos] : 0;
+        v = (v << 8) | b;
+    }
+    return v;
 }
 
 /* ---- 36-bit Physical Address Space ---- */
@@ -675,6 +741,34 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
             uint16_t r = am7990_read(&m->lance, (off >> 1) & 1, sparc_clk(&m->cpu));
             soon(m);
             *v = size == 1 ? ((off & 1) ? (r & 0xFF) : (r >> 8)) : r;
+            return 0;
+        }
+        if (off >= 0x08000000u && off < 0x08010000u) {
+            /* SUNW,DBRIe FCode PROM (dbri-prom-offset) */
+            *v = dbri_prom_read(off - 0x08000000u, size);
+            return 0;
+        }
+        if (off >= 0x08010000u && off < 0x08010100u) {
+            /* SUNW,DBRIe registers (dbri-regs-offset) */
+            uint32_t w = dbri_read(&m->dbri, off - 0x08010000u, sparc_clk(&m->cpu));
+            soon(m);
+            *v = lanes_get(w, off, size);
+            return 0;
+        }
+        return 1;
+    }
+
+    /* 0xE_E000_0000: SBus Slot E (SUNW,DBRIe PROM + registers) */
+    if (pa >= 0xEE0000000ULL && pa < 0xEF0000000ULL) {
+        uint32_t off = (uint32_t)(pa & 0x0FFFFFFFu);
+        if (off < 0x00010000u) {
+            *v = dbri_prom_read(off, size);
+            return 0;
+        }
+        if (off >= 0x00010000u && off < 0x00010100u) {
+            uint32_t w = dbri_read(&m->dbri, off - 0x00010000u, sparc_clk(&m->cpu));
+            soon(m);
+            *v = lanes_get(w, off, size);
             return 0;
         }
         return 1;
@@ -867,6 +961,24 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
                               : (uint16_t)((old & 0x00FF) | ((v & 0xFF) << 8));
             }
             am7990_write(&m->lance, adr, r, sparc_clk(&m->cpu));
+            soon(m);
+            return 0;
+        }
+        if (off >= 0x08010000u && off < 0x08010100u) {
+            uint32_t cur = dbri_read(&m->dbri, off - 0x08010000u, sparc_clk(&m->cpu));
+            uint32_t w = lanes_put(cur, off, size, v);
+            dbri_write(&m->dbri, off - 0x08010000u, w, sparc_clk(&m->cpu));
+            soon(m);
+            return 0;
+        }
+        return 1;
+    }
+    if (pa >= 0xEE0000000ULL && pa < 0xEF0000000ULL) {
+        uint32_t off = (uint32_t)(pa & 0x0FFFFFFFu);
+        if (off >= 0x00010000u && off < 0x00010100u) {
+            uint32_t cur = dbri_read(&m->dbri, off - 0x00010000u, sparc_clk(&m->cpu));
+            uint32_t w = lanes_put(cur, off, size, v);
+            dbri_write(&m->dbri, off - 0x00010000u, w, sparc_clk(&m->cpu));
             soon(m);
             return 0;
         }
@@ -1288,6 +1400,17 @@ void sun4m_init(sun4m_t *m, const sun4m_config_t *cfg)
 
     const sbusfb_config_t fb = { .type = cfg->fb_type, .ctx = m, .irq = fb_irq, .time_hz = SUN4M_CPU_HZ };
     sbusfb_init(&m->fb, &fb, cfg->fb_ram);
+    const dbri_config_t dbri_cfg = {
+        .dvma_read32 = dbri_dvma_read32,
+        .dvma_write32 = dbri_dvma_write32,
+        .dvma_read8 = dbri_dvma_read8,
+        .dvma_write8 = dbri_dvma_write8,
+        .irq = dbri_irq,
+        .audio_out = dbri_audio_out,
+        .ctx = m,
+        .cpu_hz = SUN4M_CPU_HZ,
+    };
+    dbri_init(&m->dbri, &dbri_cfg);
     m->kbd_present = m->fb.cfg.type != SBUSFB_NONE;
     const sunkbd_config_t kbd = { .ctx = m, .send = kbd_send, .layout = 0 };
     sunkbd_init(&m->kbd, &kbd);
@@ -1337,6 +1460,9 @@ static void do_reset(sun4m_t *m, uint32_t reason)
     s4dma_reset(&m->espdma);
     am7990_reset(&m->lance, now);
     sbusfb_reset(&m->fb, now);
+    m->fb_irq_on = false;
+    m->dbri_irq_on = false;
+    dbri_reset(&m->dbri);
     m->kbd_head = m->kbd_tail = 0;
 
     m->timer_cfg = 0;

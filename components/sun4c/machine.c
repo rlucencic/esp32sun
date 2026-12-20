@@ -989,7 +989,7 @@ static unsigned system_write(sun4c_t *m, uint32_t a, int size, uint32_t v)
 {
     switch (a >> 28) {
     case 0x3:
-        m->mmu.ctx = m->cache_ctx = (uint8_t)(v & (SUN4C_CONTEXTS - 1));
+        m->mmu.ctx = m->cache_ctx = (uint8_t)(v & (m->mmu.ctx_mask ? m->mmu.ctx_mask : 7));
         m->mmu_gen++;
         sparc_flush_fetch(&m->cpu);
         return 0;
@@ -1014,6 +1014,9 @@ static unsigned system_write(sun4c_t *m, uint32_t a, int size, uint32_t v)
     case 0x8: {
         uint32_t *t = &m->cache_tag[(a >> 4) & 0xFFF];
         *t = lanes_put(*t, a, size, v);
+        if (m->cfg.model == SUN4C_SS2) {
+            *t &= 0x03F8FFFCu;
+        }
         return 0;
     }
     case 0x9:
@@ -1075,7 +1078,14 @@ static int bus_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
         return 0;
     }
     if (super && boot_state(m)) {                       /* boot state: the EPROM, whatever the MMU says */
-        tlb_fill(m, t, tag, m->cfg.prom + (addr & (m->info->prom_bytes - 1) & ~0xFFFu));
+        /* On SS2, POST's Level 14 counter test sets a 262 ms limit and spins
+         * 65536 times from the uncached 8-bit EPROM (~800 ns/fetch = 32 clocks
+         * at 40 MHz); at 1 clock/insn the loop finishes in 10 ms and fails POST */
+        if (m->cfg.model == SUN4C_SS2) {
+            m->cpu.budget -= 31;
+        } else {
+            tlb_fill(m, t, tag, m->cfg.prom + (addr & (m->info->prom_bytes - 1) & ~0xFFFu));
+        }
         *insn = prom_word(m, addr, 4);
         return 0;
     }
@@ -1148,7 +1158,8 @@ static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
     case 4:
         *v = lanes_get(sun4c_mmu_pte_read(&m->mmu, addr), addr, size);
         return 0;
-    case 0xC: case 0xD: case 0xE:                       /* the flushes: no cache emulated */
+    case 0x5: case 0x6: case 0x7:                       /* SS2 hardware cache flushes */
+    case 0xC: case 0xD: case 0xE: case 0xF:             /* software cache flushes: no cache emulated */
         *v = 0;
         return 0;
     default:
@@ -1186,6 +1197,13 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
                 }
             }
             e = phys_write(m, type, pa, size, v);
+            if (e == SUN4C_SER_TIMEOUT && type == 1 && m->cfg.model == SUN4C_SS2) {
+                m->aser |= 0x100u | SUN4C_SER_TIMEOUT;  /* WBACKERR (bit 8) + TIMEOUT (bit 5) */
+                m->asevar = addr;
+                m->async_irq = true;
+                update_irl(m);
+                return 0;
+            }
         }
         break;
     }
@@ -1202,7 +1220,8 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
         m->mmu_gen++;
         sparc_flush_fetch(&m->cpu);
         return 0;
-    case 0xC: case 0xD: case 0xE:
+    case 0x5: case 0x6: case 0x7:
+    case 0xC: case 0xD: case 0xE: case 0xF:
         return 0;
     default:
         e = absent(m, DEV_ASI, addr);
@@ -1241,7 +1260,11 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     m->cache_tag = (uint32_t *)(void *)cfg->cache_ram;
     m->cache_data = cfg->cache_ram + 4096 * 4;
     m->clk_us = m->info->cpu_hz / 1000000;
-    const sparc_model_t cpu = { .nwindows = 7, .impl = 0, .ver = 0, .fpu_ver = 3, .v8 = false };    /* MB86901 + Weitek 3170 */
+    const sparc_model_t cpu = cfg->model == SUN4C_SS2
+        ? (sparc_model_t){ .nwindows = 8, .impl = 1, .ver = 0, .fpu_ver = 3, .v8 = false }  /* CY7C601 + Weitek 3170 */
+        : (sparc_model_t){ .nwindows = 7, .impl = 0, .ver = 0, .fpu_ver = 3, .v8 = false }; /* MB86901 + Weitek 3170 */
+    m->mmu.ctx_mask = (cfg->model == SUN4C_SS2 && SUN4C_CONTEXTS >= 16) ? 15 : 7;
+    m->mmu.pmeg_mask = (cfg->model == SUN4C_SS2 && SUN4C_PMEGS >= 256) ? 255 : 127;
     const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write,
                               .fetch_page = bus_fetch_page };
     sparc_init(&m->cpu, &cpu, &bus);

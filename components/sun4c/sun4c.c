@@ -13,6 +13,14 @@ static const sun4c_model_info_t s_models[SUN4C_MODELS] = {
         .prom_bytes = 128 * 1024,       /* a 27C010 */
         .idprom_type = 0x51,            /* sun4c (0x50), the SPARCstation 1 */
     },
+    [SUN4C_SS2] = {
+        .name = "SPARCstation 2",
+        .sun_name = "Sun 4/75",
+        .cpu = "Cypress CY7C601 at 40 MHz",
+        .cpu_hz = 40000000,
+        .prom_bytes = 256 * 1024,       /* a 27C020 */
+        .idprom_type = 0x55,            /* sun4c (0x50), the SPARCstation 2 */
+    },
 };
 
 const sun4c_model_info_t *sun4c_model_info(sun4c_model_t model)
@@ -29,6 +37,7 @@ const sun4c_model_info_t *sun4c_model_info(sun4c_model_t model)
 static const sun4c_prom_t s_proms[] = {
     { SUN4C_SS1, "2.9", 0xE3F103A9u },
     { SUN4C_SS1, "1.3", 0x1A8DC5B1u },
+    { SUN4C_SS2, "2.9", 0xD04132B3u },
 };
 
 uint32_t sun4c_crc32(const uint8_t *data, size_t size)

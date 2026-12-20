@@ -348,6 +348,11 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
 
 The SPARC emulator is tried on the Tab5 first, the SDL version after.
 Faster and later CPUs (the SS1+'s 25 MHz, the SS2, sun4m) come later.
+- **SPARCstation 2** (`SUN4C_SS2`, Sun 4/75, Cypress CY7C601 at 40 MHz,
+  8 register windows, Weitek 3170 FPU, 16 MMU contexts / 256 PMEGs on
+  desktop builds, 256 KB `SS2-29.ROM` CRC-32 `0xD04132B3`, IDPROM `0x55`):
+  added 2026-12-20; passes all 16-context & 256-PMEG POST tests, SBus
+  probe, and prints the SPARCstation 2 ROM Rev. 2.9 banner.
 
 ## Known limitations
 

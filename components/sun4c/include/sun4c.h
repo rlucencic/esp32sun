@@ -47,6 +47,7 @@
 
 typedef enum {
     SUN4C_SS1,                      /* SPARCstation 1, Sun 4/60 */
+    SUN4C_SS2,                      /* SPARCstation 2, Sun 4/75 */
     SUN4C_MODELS
 } sun4c_model_t;
 

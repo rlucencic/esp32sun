@@ -19,9 +19,14 @@
 #include <stdint.h>
 
 enum {
+#ifdef ESP_PLATFORM
     SUN4C_CONTEXTS = 8,
-    SUN4C_SEGMENTS = 4096,
     SUN4C_PMEGS = 128,
+#else
+    SUN4C_CONTEXTS = 16,
+    SUN4C_PMEGS = 256,
+#endif
+    SUN4C_SEGMENTS = 4096,
     SUN4C_PMEG_PAGES = 64,
 };
 
@@ -49,8 +54,10 @@ enum {
 };
 
 typedef struct {
-    uint8_t ctx;                            /* the MMU's context register (bits 2:0) */
-    uint8_t segmap[SUN4C_CONTEXTS][SUN4C_SEGMENTS];     /* PMEG numbers (7 bits) */
+    uint8_t ctx;                            /* the MMU's context register */
+    uint8_t ctx_mask;                       /* 7 on SS1 (8 ctx), 15 on SS2 (16 ctx) */
+    uint8_t pmeg_mask;                      /* 127 on SS1 (128 PMEGs), 255 on SS2 (256 PMEGs) */
+    uint8_t segmap[SUN4C_CONTEXTS][SUN4C_SEGMENTS];     /* PMEG numbers */
     uint32_t pte[SUN4C_PMEGS][SUN4C_PMEG_PAGES];
 } sun4c_mmu_t;
 
@@ -106,7 +113,8 @@ static inline uint8_t sun4c_mmu_seg_read(const sun4c_mmu_t *m, uint32_t va)
 
 static inline void sun4c_mmu_seg_write(sun4c_mmu_t *m, uint32_t va, uint8_t pmeg)
 {
-    m->segmap[m->ctx][(va >> 18) & 0xFFF] = pmeg & (SUN4C_PMEGS - 1);
+    uint8_t mask = m->pmeg_mask ? m->pmeg_mask : 127;
+    m->segmap[m->ctx][(va >> 18) & 0xFFF] = pmeg & mask;
 }
 
 static inline uint32_t sun4c_mmu_pte_read(const sun4c_mmu_t *m, uint32_t va)

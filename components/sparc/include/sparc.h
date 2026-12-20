@@ -53,6 +53,7 @@ enum {
 typedef struct {
     int nwindows;                       /* register windows: the MB86901's 7 */
     uint8_t impl, ver;                  /* PSR's implementation and version */
+    uint8_t fpu_ver;                    /* FSR.ver (0: no FPU; 3: Weitek 3170) */
     bool v8;                            /* V8's instructions */
 } sparc_model_t;
 
@@ -95,6 +96,8 @@ typedef struct sparc {
     uint8_t icc;                        /* N Z V C as bits 3-0 */
     uint8_t s, ps, et, ef, ec, pil, cwp;
     uint32_t wim, tbr, y;
+    uint32_t f[32];                     /* FPU registers (f0-f31; doubles in even/odd pairs) */
+    uint32_t fsr;                       /* Floating-Point State Register */
     uint8_t irl;                        /* the interrupt request level, 0-15 */
 
     bool error_mode;                    /* a trap with traps disabled: stopped */

@@ -1987,6 +1987,88 @@ static void kbd_tests(void)
     check(!sunmouse_send(&ms), "mouse: dropped (nobody listening)");
 }
 
+/* ---- Weitek 3170 SPARC FPU ---- */
+
+static uint32_t s_fpu_mem[256];
+
+static int fpu_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
+{
+    (void)ctx; (void)asi;
+    *insn = s_fpu_mem[(addr >> 2) & 255];
+    return 0;
+}
+
+static int fpu_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
+{
+    (void)ctx; (void)asi; (void)size;
+    *v = s_fpu_mem[(addr >> 2) & 255];
+    return 0;
+}
+
+static int fpu_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
+{
+    (void)ctx; (void)asi; (void)size;
+    s_fpu_mem[(addr >> 2) & 255] = v;
+    return 0;
+}
+
+static void fpu_tests(void)
+{
+    sparc_t c;
+    const sparc_model_t mod = { .nwindows = 7, .impl = 0, .ver = 0, .fpu_ver = 3, .v8 = false };
+    const sparc_bus_t bus = { .fetch = fpu_fetch, .read = fpu_read, .write = fpu_write };
+    memset(s_fpu_mem, 0, sizeof(s_fpu_mem));
+    sparc_init(&c, &mod, &bus);
+
+    /* EF=0 after reset: FP instruction traps SPARC_TT_FP_DISABLED, FSR.ver == 3 */
+    check(((c.fsr >> 17) & 7) == 3 && !c.ef, "fpu: reset FSR.ver=3 and EF=0");
+    sparc_set_psr(&c, sparc_get_psr(&c) | 0x20);        /* ET=1, EF=0 */
+    s_fpu_mem[0] = 0x81A00822u;                         /* FADDs %f0, %f2, %f0 */
+    sparc_step(&c);
+    check(c.last_tt == SPARC_TT_FP_DISABLED, "fpu: EF=0 traps fp_disabled");
+
+    /* Enable EF=1 and run: LDF, FiTOd, FMULd, FADDd, FSQRTd, FdTOi, STDF, STFSR, FCMPd + FBE */
+    sparc_reset(&c);
+    sparc_set_psr(&c, sparc_get_psr(&c) | 0x1020u);     /* EF=1, ET=1 */
+    check(c.ef == 1, "fpu: EF=1 accepted when fpu_ver != 0");
+
+    /* Data at 0x100: int32(3), int32(4) */
+    s_fpu_mem[0x40] = 3;
+    s_fpu_mem[0x41] = 4;
+
+    /* Program at 0x00: compute sqrt(3.0^2 + 4.0^2) == 5.0, compare with 5.0, branch FBE */
+    uint32_t prog[] = {
+        0xC1002100u, /* 00: ldf [%g0+0x100], %f0  (3) */
+        0xC5002104u, /* 04: ldf [%g0+0x104], %f2  (4) */
+        0x89A01900u, /* 08: fitod %f0, %f4        (3.0) */
+        0x8DA01902u, /* 0C: fitod %f2, %f6        (4.0) */
+        0x91A10944u, /* 10: fmuld %f4, %f4, %f8   (9.0) */
+        0x95A18946u, /* 14: fmuld %f6, %f6, %f10  (16.0) */
+        0x99A2084Au, /* 18: faddd %f8, %f10, %f12 (25.0) */
+        0x9DA0054Cu, /* 1C: fsqrtd %f12, %f14     (5.0) */
+        0xA1A01A4Eu, /* 20: fdtoi %f14, %f16      (int 5) */
+        0xE1202110u, /* 24: stf %f16, [%g0+0x110] */
+        0xDD382118u, /* 28: stdf %f14, [%g0+0x118] */
+        0xC1282120u, /* 2C: stfsr [%g0+0x120] */
+        0x81AB8A4Eu, /* 30: fcmpd %f14, %f14      (fcc = 0 '=') */
+        0x13800003u, /* 34: fbe .+12 -> 0x40 */
+        0x01000000u, /* 38: nop */
+        0x82102001u, /* 3C: mov 1, %g1 (skipped) */
+        0x8210202Au, /* 40: mov 42, %g1 (taken target) */
+    };
+    for (size_t i = 0; i < sizeof(prog) / sizeof(prog[0]); i++) {
+        s_fpu_mem[i] = prog[i];
+    }
+    for (int i = 0; i < 16; i++) {
+        sparc_step(&c);
+    }
+    check(s_fpu_mem[0x44] == 5, "fpu: sqrt(3^2 + 4^2) -> int 5");
+    check(s_fpu_mem[0x46] == 0x40140000u && s_fpu_mem[0x47] == 0x00000000u,
+          "fpu: stdf 5.0 = 0x40140000_00000000");
+    check(((s_fpu_mem[0x48] >> 17) & 7) == 3, "fpu: stfsr has ver=3");
+    check(((c.fsr >> 10) & 3) == 0 && sparc_reg(&c, 1) == 42, "fpu: fcmpd + fbe taken");
+}
+
 int main(void)
 {
     scc_tests();
@@ -2005,6 +2087,7 @@ int main(void)
     fb_tests();
     cg3_tests();
     kbd_tests();
+    fpu_tests();
     printf("chips  %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

@@ -1241,7 +1241,7 @@ void sun4c_init(sun4c_t *m, const sun4c_config_t *cfg)
     m->cache_tag = (uint32_t *)(void *)cfg->cache_ram;
     m->cache_data = cfg->cache_ram + 4096 * 4;
     m->clk_us = m->info->cpu_hz / 1000000;
-    const sparc_model_t cpu = { .nwindows = 7, .impl = 0, .ver = 0, .v8 = false };    /* the MB86901 */
+    const sparc_model_t cpu = { .nwindows = 7, .impl = 0, .ver = 0, .fpu_ver = 3, .v8 = false };    /* MB86901 + Weitek 3170 */
     const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write,
                               .fetch_page = bus_fetch_page };
     sparc_init(&m->cpu, &cpu, &bus);

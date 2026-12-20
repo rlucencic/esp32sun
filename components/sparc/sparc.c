@@ -112,7 +112,7 @@ void sparc_set_psr(sparc_t *s, uint32_t psr)
 {
     s->icc = (psr >> 20) & 15;
     s->ec = 0;                          /* no coprocessor */
-    s->ef = 0;                          /* (no FPU yet) */
+    s->ef = s->model.fpu_ver ? ((psr >> 12) & 1) : 0;
     s->pil = (psr >> 8) & 15;
     s->s = (psr >> 7) & 1;
     s->ps = (psr >> 6) & 1;
@@ -130,18 +130,21 @@ void sparc_init(sparc_t *s, const sparc_model_t *model, const sparc_bus_t *bus)
     }
     s->bus = *bus;
     s->ftag = 2;
+    s->fsr = (uint32_t)(s->model.fpu_ver & 7u) << 17;
     load_window(s);
 }
 
 void sparc_reset(sparc_t *s)
 {
     s->et = 0;
+    s->ef = 0;
     s->s = 1;
     s->pc = 0;
     s->npc = 4;
     s->error_mode = false;
     s->last_tt = SPARC_TT_RESET;
     s->tbr &= ~0xFF0u;
+    s->fsr = (uint32_t)(s->model.fpu_ver & 7u) << 17;
     s->irl = 0;
     update_attn(s);
 }
@@ -520,6 +523,8 @@ static void control(sparc_t *s, uint32_t insn)
     next(s);
 }
 
+#include "sparc_fpu.h"
+
 static void memory(sparc_t *s, uint32_t insn)
 {
     const int rd = (insn >> 25) & 31, op3 = (insn >> 19) & 63, rs1 = (insn >> 14) & 31;
@@ -528,8 +533,11 @@ static void memory(sparc_t *s, uint32_t insn)
     int asi = data_asi(s);
 
     if (op3 >= 0x20) {
-        /* the FPU's (none yet) and the coprocessor's (none on Sun's machines) */
-        trap(s, op3 >= 0x30 ? SPARC_TT_CP_DISABLED : SPARC_TT_FP_DISABLED);
+        if (op3 >= 0x30) {
+            trap(s, SPARC_TT_CP_DISABLED);
+            return;
+        }
+        fpu_load_store(s, insn, asi, addr);
         return;
     }
     if (op3 & 0x10) {                                           /* alternate space */
@@ -681,8 +689,12 @@ static inline __attribute__((always_inline)) int step(sparc_t *s)
         case 2:                                                 /* Bicc */
             branch(s, cond(s, c), annul, (c & 7) == 0, target);
             break;
-        case 6:                                                 /* FBfcc: no FPU yet */
-            trap(s, SPARC_TT_FP_DISABLED);
+        case 6:                                                 /* FBfcc */
+            if (!s->ef) {
+                trap(s, SPARC_TT_FP_DISABLED);
+            } else {
+                branch(s, fpu_cond(s->fsr, c), annul, (c & 7) == 0, target);
+            }
             break;
         case 7:                                                 /* CBccc: no coprocessor */
             trap(s, SPARC_TT_CP_DISABLED);
@@ -712,8 +724,10 @@ static inline __attribute__((always_inline)) int step(sparc_t *s)
                 break;
             }
             arith(s, insn);
-        } else if (op3 == 0x34 || op3 == 0x35) {
-            trap(s, SPARC_TT_FP_DISABLED);              /* FPop: no FPU yet */
+        } else if (op3 == 0x34) {
+            fpu_op1(s, insn);                                   /* FPop1 */
+        } else if (op3 == 0x35) {
+            fpu_op2(s, insn);                                   /* FPop2 */
         } else if (op3 == 0x36 || op3 == 0x37) {
             trap(s, SPARC_TT_CP_DISABLED);
         } else {

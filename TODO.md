@@ -198,10 +198,14 @@ a translating core (esp32ami's TODO 19 took its 68EC020 from ~55% to
    SPARC (QEMU's, a test oracle only), 0 different (80000 over four seeds;
    a planted MULScc and an ADDXcc error were caught). On the Pi 5 (GCC 15,
    LLVM 21) `programs.py` and `roundtrip.py` the same, sdlsun built
-   without warnings (Unicorn not there). Not done: the FPU
-   (the Weitek 3170, FSR version 3): FP instructions trap as disabled (PSR's
-   EF can't be set) until the PROM or SunOS needs one; IFLUSH is a NOP
-   (whether the SS1 wires it to a trap: open, docs/hardware.md).
+   without warnings (Unicorn not there). FPU (the Weitek 3170, FSR
+   version 3): done 2026-12-20 (`sparc_fpu.h`: `PSR.EF`, `f[32]`, `fsr`,
+   `LDF`/`LDDF`/`LDFSR`/`STF`/`STDF`/`STFSR`/`STDFQ`, `FBfcc`, `FPop1`
+   single/double arithmetic, `sqrt`, conversions, `mov`/`neg`/`abs`,
+   `FPop2` `FCMP`/`FCMPE`, IEEE rounding & exception traps, `ftt=3` for
+   unimplemented/quad ops; verified in `chips_test` 302/302 and SunOS
+   4.1.4). IFLUSH is a NOP (whether the SS1 wires it to a trap: open,
+   docs/hardware.md).
 
 3. **Basic machine** (`components/sun4c`). Done 2026-12-04: the memory
    (four SIMM sets' 16 MB windows, 4 MB sets mirrored, empty sets losing

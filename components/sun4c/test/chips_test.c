@@ -1227,6 +1227,28 @@ static void audio_tests(void)
           "A-law: AA full scale, D5 the smallest step, 2A full scale negative");
     audio_ireg(&a, 0x6C, (const uint8_t[]){ 0x04 }, 1, t);         /* MMR3: digital loopback 2 */
     check(audio_frame(&a, 0xAA, &t) == 0, "MMR3's D/A loopback: the outputs off");
+    /* Tone generator: FTGR1=64 (1000 Hz at 8 kHz/512), ATGR1=0xFF, MMR2.GEN */
+    audio_ireg(&a, 0x6C, (const uint8_t[]){ 0x00 }, 1, t);         /* loopback off */
+    audio_ireg(&a, 0x69, (const uint8_t[]){ 0x00 }, 1, t);         /* mu-law, gains 0 dB */
+    audio_ireg(&a, 0x67, (const uint8_t[]){ 64, 32 }, 2, t);       /* FTGR1=1000 Hz, FTGR2=500 Hz */
+    audio_ireg(&a, 0x68, (const uint8_t[]){ 0xFF, 0x80 }, 2, t);   /* ATGR1=full, ATGR2=half */
+    audio_ireg(&a, 0x6A, (const uint8_t[]){ 0x10 }, 1, t);         /* MMR2.GEN (single tone) */
+    int crossings = 0, peak = 0;
+    int16_t prev = 0;
+    for (int i = 0; i < 800; i++) {
+        int16_t cur = audio_frame(&a, 0xFF, &t);                   /* silence on Bb, tone only */
+        if (prev <= 0 && cur > 0) crossings++;
+        if (cur > peak) peak = cur;
+        prev = cur;
+    }
+    check(crossings >= 99 && crossings <= 101 && peak > 15000, "tone generator: FTGR1=64 gives 1000 Hz (~100 cycles in 0.1 s)");
+    audio_ireg(&a, 0x6A, (const uint8_t[]){ 0x18 }, 1, t);         /* MMR2.GEN | DTMF */
+    int dtmf_peak = 0;
+    for (int i = 0; i < 64; i++) {
+        int16_t cur = audio_frame(&a, 0xFF, &t);
+        if (cur > dtmf_peak) dtmf_peak = cur;
+    }
+    check(dtmf_peak > 20000, "DTMF mode sums both tone generators");
 }
 
 /* ---- The disk image window ---- */

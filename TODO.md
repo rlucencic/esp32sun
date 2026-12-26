@@ -32,8 +32,9 @@ the cores moved here (2026-12-04, the user's order: the Tab5 first).
    diskette into /dev/audio comes out at those frequencies, whole, no
    gaps, at SunOS's +11.5 dB. On the Tab5: built (the speaker task reads a
    ring in PSRAM), not tried on the board. The Type 4's bell and clicks
-   in it too (2026-12-07). Left: the R filter and the tone generators if
-   software uses them.
+   in it too (2026-12-07). Tone generators (`FTGR`/`ATGR`, `MMR2.GEN` &
+   `DTMF`) added 2026-12-26 (`am79c30.c`, checked in `chips_test`). Left:
+   the R filter if software uses it.
 5. The clock: the PROM 2.9 restarts it at 1968 when its seconds don't
    move within ~430 ms (emulated) of reset: on a real SS1 that window is
    over a second, so the obio accesses take longer there (their wait

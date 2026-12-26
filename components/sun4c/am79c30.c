@@ -16,16 +16,23 @@
  * DLC registers 1-7 in order, as the other groups do theirs; the
  * coefficients have "no default value upon power-up": zeros here.
  */
+#include <math.h>
 #include <string.h>
 #include "am79c30.h"
 
 #define NEVER   UINT64_MAX
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 enum { IR_BBUFF = 0x10, INIT_INT_OFF = 0x04, MCR4_INT_EN = 0x08, CH_BA = 3, CH_BB = 4 };
-enum { MMR1_ALAW = 0x01, MMR1_GR = 0x04, MMR1_GER = 0x08, MMR3_DLB2 = 0x04 };
+enum { MMR1_ALAW = 0x01, MMR1_GR = 0x04, MMR1_GER = 0x08, MMR2_DTMF = 0x08, MMR2_GEN = 0x10, MMR3_DLB2 = 0x04 };
 #define MAP_GR      34                  /* (map[]: the GR code, LSB first) */
 #define MAP_GER     36
+#define MAP_FTGR    40
+#define MAP_ATGR    42
 #define MAP_MMR1    44
+#define MAP_MMR2    45
 #define MAP_MMR3    46
 
 /* ---- The main audio processor's receive path ---- */
@@ -80,26 +87,47 @@ static float gain_ger(const uint8_t *code)
 
 static void update_gain(am79c30_t *a)
 {
-    float g = 1.0f;
+    float g = 1.0f, ger = 1.0f;
     if (a->map[MAP_MMR1] & MMR1_GR) {
         g *= gain_gr(&a->map[MAP_GR]);
     }
     if (a->map[MAP_MMR1] & MMR1_GER) {
-        g *= gain_ger(&a->map[MAP_GER]);
+        ger = gain_ger(&a->map[MAP_GER]);
+        g *= ger;
     }
     if (a->map[MAP_MMR3] & MMR3_DLB2) {
         g = 0.0f;                               /* (the D/A looped back: EAR and LS off) */
+        ger = 0.0f;
     }
     if (g < 0.0f) {
         g = -g;                                 /* (a sign only inverts the wave) */
     }
+    if (ger < 0.0f) {
+        ger = -ger;
+    }
     a->gain_q12 = (int32_t)(g * 4096.0f + 0.5f);
+    a->ger_q12 = (int32_t)(ger * 4096.0f + 0.5f);
 }
 
-static int16_t receive(const am79c30_t *a, uint8_t byte)
+static int16_t receive(am79c30_t *a, uint8_t byte)
 {
     int32_t s = (a->map[MAP_MMR1] & MMR1_ALAW) ? alaw(byte) : mulaw(byte);
     int64_t v = ((int64_t)s * a->gain_q12) >> 12;
+    if (a->map[MAP_MMR2] & MMR2_GEN) {
+        /* Programmable tone generator: f = FTGR * (8000 / 512) Hz, amplitude ATGR */
+        int32_t tone = 0;
+        int n_tones = (a->map[MAP_MMR2] & MMR2_DTMF) ? 2 : 1;
+        for (int i = 0; i < n_tones; i++) {
+            uint8_t f = a->map[MAP_FTGR + i];
+            uint8_t amp = a->map[MAP_ATGR + i];
+            a->tone_phase[i] = (uint16_t)((a->tone_phase[i] + f) & 511);
+            if (f && amp) {
+                double rad = (2.0 * M_PI * a->tone_phase[i]) / 512.0;
+                tone += (int32_t)(sin(rad) * ((double)amp * 16000.0 / 255.0));
+            }
+        }
+        v += ((int64_t)tone * a->ger_q12) >> 12;
+    }
     return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 }
 
@@ -114,11 +142,14 @@ static void update_irq(am79c30_t *a)
     }
 }
 
-/* The MAP and the MPI's Bb channel connected, the chip active: frames run */
+/* The MAP and the MPI's Bb channel connected (or tone generator on), the chip active: frames run */
 static bool bb_running(const am79c30_t *a)
 {
     if ((a->init & 3) != 1) {
         return false;
+    }
+    if (a->map[MAP_MMR2] & MMR2_GEN) {
+        return true;
     }
     for (int i = 0; i < 3; i++) {
         int hi = a->mcr[i] >> 4, lo = a->mcr[i] & 15;
@@ -290,6 +321,7 @@ void am79c30_write(am79c30_t *a, int reg, uint8_t v, uint64_t now)
             update_irq(a);
         } else if (a->cr >= 0x61 && a->cr <= 0x6E) {
             update_gain(a);                     /* (the MAP's registers) */
+            plan(a);                            /* (MMR2.GEN can start/stop frames) */
         }
         break;
     }

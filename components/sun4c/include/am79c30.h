@@ -60,6 +60,8 @@ typedef struct {
     uint8_t dlc[24];                /* FRAR1-3, SRAR1-3, TAR, DRLR, DTCR, DMR1, DMR2, RNGR1-2, FRAR4, SRAR4, DMR3, DMR4, EFCR */
     uint8_t pp[8];                  /* PPCR1, PPIER, MTDR, CITDR0, CITDR1, PPCR2 */
     int32_t gain_q12;               /* the receive path's gain now (4096: 0 dB) */
+    int32_t ger_q12;                /* GER gain alone (for tone generators, 4096: 0 dB) */
+    uint16_t tone_phase[2];         /* 9-bit phase accumulators for FTGR1/FTGR2 (8 kHz / 512) */
 } am79c30_t;
 
 void am79c30_init(am79c30_t *a, const am79c30_config_t *cfg);

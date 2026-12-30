@@ -164,3 +164,4 @@ void sun4m_mouse(sun4m_t *m, int dx, int dy, uint8_t buttons);
 int sun4m_net_receive(sun4m_t *m, const uint8_t *frame, int len);
 int sun4m_peek(sun4m_t *m, uint32_t va, bool super);
 bool sun4m_poke(sun4m_t *m, uint32_t va, bool super, uint8_t byte);
+void sun4m_floppy_insert(sun4m_t *m, const i82072_diskette_t *d);

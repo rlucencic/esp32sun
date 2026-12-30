@@ -1481,6 +1481,12 @@ void sun4m_reset(sun4m_t *m)
     do_reset(m, 0);
 }
 
+void sun4m_floppy_insert(sun4m_t *m, const i82072_diskette_t *d)
+{
+    i82072_insert(&m->fdc, 0, d, sparc_clk(&m->cpu));
+    plan_events(m);
+}
+
 void sun4m_run(sun4m_t *m, uint32_t clocks)
 {
     uint64_t end = sparc_clk(&m->cpu) + clocks;

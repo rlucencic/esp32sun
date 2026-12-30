@@ -34,6 +34,7 @@ typedef enum {
     SBUSFB_NONE,
     SBUSFB_BWTWO,
     SBUSFB_CGTHREE,
+    SBUSFB_CGSIX,
 } sbusfb_type_t;
 
 #define SBUSFB_WIDTH        1152
@@ -49,12 +50,20 @@ typedef enum {
 #define SBUSFB_RAM_BYTES(vram, cg)  ((vram) + SBUSFB_HEIGHT * 2 + ((cg) ? 256 * 5 : 0))
 static inline uint32_t sbusfb_ram_bytes(int type)
 {
-    return type == SBUSFB_CGTHREE ? SBUSFB_RAM_BYTES(SBUSFB_CG3_VRAM, 1) :
+    return (type == SBUSFB_CGTHREE || type == SBUSFB_CGSIX) ? SBUSFB_RAM_BYTES(SBUSFB_CG3_VRAM, 1) :
            type == SBUSFB_BWTWO ? SBUSFB_RAM_BYTES(SBUSFB_BW2_VRAM, 0) : 0;
 }
 
 #define SBUSFB_REGS         0x400000u
 #define SBUSFB_VRAM         0x800000u
+/* cgsix (GX) SBus offsets */
+#define CG6_DAC_OFFSET      0x200000u
+#define CG6_FHC_OFFSET      0x300000u
+#define CG6_THC_OFFSET      0x301000u
+#define CG6_FBC_OFFSET      0x700000u
+#define CG6_THC_VIDEN       0x00000400u
+#define CG6_THC_INTEN       0x00000100u
+#define CG6_THC_INTR        0x00000010u
 
 /* The control register's bits, the status register's (NetBSD's btreg.h) */
 #define SBUSFB_CTL_IENAB    0x80
@@ -91,6 +100,15 @@ typedef struct {
     bool intr;
     uint64_t next_vbl;              /* the next vertical retrace */
     uint32_t frame;                 /* time units a frame */
+    /* cgsix (GX) FHC, THC (timing + 32x32 hardware cursor), and FBC (2D accelerator) */
+    uint32_t fhc_cfg;
+    uint32_t thc_misc, thc_cursxy;
+    uint32_t thc_cursmask[32], thc_cursbits[32];
+    uint32_t fbc_misc, fbc_fg, fbc_bg, fbc_alu, fbc_pm;
+    int32_t fbc_x[4], fbc_y[4];
+    int32_t fbc_offx, fbc_offy, fbc_incx, fbc_incy;
+    int32_t fbc_clipminx, fbc_clipminy, fbc_clipmaxx, fbc_clipmaxy;
+    uint8_t fbc_prim;               /* 0 rect/quad, 1 line, 2 point */
 } sbusfb_t;
 
 /* A card of a type (SBUSFB_NONE: none), its memory and keys in `ram`
@@ -109,7 +127,9 @@ void sbusfb_sync(sbusfb_t *fb, uint64_t now);
 
 static inline uint64_t sbusfb_next_event(const sbusfb_t *fb)
 {
-    return (fb->regs[0x10] & SBUSFB_CTL_IENAB) ? fb->next_vbl : UINT64_MAX;
+    bool ien = fb->cfg.type == SBUSFB_CGSIX ? ((fb->thc_misc & CG6_THC_INTEN) != 0)
+                                            : ((fb->regs[0x10] & SBUSFB_CTL_IENAB) != 0);
+    return ien ? fb->next_vbl : UINT64_MAX;
 }
 
 static inline bool sbusfb_is_vram(uint32_t offset)
@@ -129,7 +149,8 @@ static inline uint8_t *sbusfb_vram_at(const sbusfb_t *fb, uint32_t offset)
 static inline void sbusfb_vram_written(sbusfb_t *fb, uint32_t offset)
 {
     uint32_t o = offset & fb->vram_mask;
-    uint32_t line = fb->cfg.type == SBUSFB_CGTHREE ? o / SBUSFB_CG3_LINEBYTES : o / SBUSFB_BW2_LINEBYTES;
+    uint32_t line = (fb->cfg.type == SBUSFB_CGTHREE || fb->cfg.type == SBUSFB_CGSIX)
+                        ? o / SBUSFB_CG3_LINEBYTES : o / SBUSFB_BW2_LINEBYTES;
     fb->version++;
     if (line < SBUSFB_HEIGHT) {
         fb->line_key[line]++;
@@ -139,6 +160,9 @@ static inline void sbusfb_vram_written(sbusfb_t *fb, uint32_t offset)
 /* What the screen shows: the video enabled (the PROM's install, SunOS) */
 static inline bool sbusfb_video(const sbusfb_t *fb)
 {
+    if (fb->cfg.type == SBUSFB_CGSIX) {
+        return (fb->thc_misc & CG6_THC_VIDEN) != 0;
+    }
     return fb->cfg.type != SBUSFB_NONE && (fb->regs[0x10] & SBUSFB_CTL_VENAB);
 }
 

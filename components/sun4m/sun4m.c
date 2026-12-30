@@ -68,37 +68,113 @@ static void log_msg(sun4m_t *m, const char *fmt, uint64_t a1, uint32_t a2)
     m->cfg.log(m->cfg.ctx, buf);
 }
 
+/* ---- Per-CPU helpers (CPU 0 in sun4m_t, CPUs 1..3 in aux_cpu[]) ---- */
+
+static inline sparc_t *cpu_sparc(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->cpu : &m->aux_cpu[cid - 1].cpu;
+}
+
+static inline srmmu_t *cpu_mmu(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->mmu : &m->aux_cpu[cid - 1].mmu;
+}
+
+static inline sun4m_tlb_t *cpu_itlb(sun4m_t *m, int cid)
+{
+    return cid == 0 ? m->itlb : m->aux_cpu[cid - 1].itlb;
+}
+
+static inline sun4m_tlb_t *cpu_rtlb(sun4m_t *m, int cid)
+{
+    return cid == 0 ? m->rtlb : m->aux_cpu[cid - 1].rtlb;
+}
+
+static inline sun4m_tlb_t *cpu_wtlb(sun4m_t *m, int cid)
+{
+    return cid == 0 ? m->wtlb : m->aux_cpu[cid - 1].wtlb;
+}
+
+static inline uint32_t *cpu_mmu_gen(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->mmu_gen : &m->aux_cpu[cid - 1].mmu_gen;
+}
+
+static inline uint32_t *cpu_asi4c(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->asi4c : &m->aux_cpu[cid - 1].asi4c;
+}
+
+static inline uint32_t (*cpu_tlb_diag(sun4m_t *m, int cid))[64]
+{
+    return cid == 0 ? m->tlb_diag : m->aux_cpu[cid - 1].tlb_diag;
+}
+
+static inline uint32_t *cpu_int_pend_ptr(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->cpu_int_pend : &m->aux_cpu[cid - 1].int_pend;
+}
+
+static inline uint32_t *cpu_hw_pend_ptr(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->cpu_hw_pend : &m->aux_cpu[cid - 1].hw_pend;
+}
+
+static inline sun4m_counter_t *cpu_counter(sun4m_t *m, int cid)
+{
+    return cid == 0 ? &m->counter[1] : &m->aux_cpu[cid - 1].counter;
+}
+
+static inline void cpu_sync_clk(sparc_t *s, uint64_t clk)
+{
+    s->clk_base = clk;
+    s->run_len = 0;
+    s->budget = 0;
+}
+
 /* ---- TLB management ---- */
+
+static void flush_tlb_cpu(sun4m_t *m, int cid)
+{
+    (*cpu_mmu_gen(m, cid))++;
+    sparc_flush_fetch(cpu_sparc(m, cid));
+}
 
 static void flush_tlb(sun4m_t *m)
 {
-    m->mmu_gen++;
-    sparc_flush_fetch(&m->cpu);
+    for (int i = 0; i < m->ncpus; i++) {
+        flush_tlb_cpu(m, i);
+    }
 }
 
 /* ---- Interrupts (Slavio Interrupt Controller) ---- */
 
-static void update_irl(sun4m_t *m)
+static void update_irl_cpu(sun4m_t *m, int cid)
 {
     int level = 0;
     uint32_t hw_mask = 0;
     uint32_t irl_mask = 0;
+    int target = (int)(m->sys_int_target & 3u);
+    if (target >= m->ncpus) {
+        target = 0;
+    }
     if (!(m->sys_int_mask & SYSINT_MASTER)) {
-        uint32_t active = m->sys_int_pend & ~m->sys_int_mask;
-
-        if (active & SYSINT_SCSI)    { hw_mask |= 1u << 4; }
-        if (active & SYSINT_ETHER)   { hw_mask |= 1u << 6; }
-        if (active & SYSINT_SBUS5)   { hw_mask |= 1u << 9; }
-        if (active & SYSINT_TIMER10) { hw_mask |= 1u << 10; }
-        if (active & SYSINT_FLOPPY)  { hw_mask |= 1u << 11; }
-        if (active & SYSINT_SERIAL)  { hw_mask |= 1u << 12; }
-        if (m->counter[1].reached && !(m->timer_cfg & 1u) && !(m->sys_int_mask & (1u << 29))) {
+        if (cid == target) {
+            uint32_t active = m->sys_int_pend & ~m->sys_int_mask;
+            if (active & SYSINT_SCSI)    { hw_mask |= 1u << 4; }
+            if (active & SYSINT_ETHER)   { hw_mask |= 1u << 6; }
+            if (active & SYSINT_SBUS5)   { hw_mask |= 1u << 9; }
+            if (active & SYSINT_TIMER10) { hw_mask |= 1u << 10; }
+            if (active & SYSINT_FLOPPY)  { hw_mask |= 1u << 11; }
+            if (active & SYSINT_SERIAL)  { hw_mask |= 1u << 12; }
+        }
+        if (cpu_counter(m, cid)->reached && !(m->timer_cfg & (1u << cid)) && !(m->sys_int_mask & (1u << 29))) {
             hw_mask |= 1u << 14;
         }
         irl_mask = hw_mask;
 
         /* Per-CPU soft interrupts (bits 31:17 -> IRL 15..1) */
-        uint32_t soft = m->cpu_int_pend >> 17;
+        uint32_t soft = (*cpu_int_pend_ptr(m, cid)) >> 17;
         for (int l = 1; l <= 15; l++) {
             if (soft & (1u << (l - 1))) {
                 irl_mask |= 1u << l;
@@ -108,8 +184,15 @@ static void update_irl(sun4m_t *m)
             level++;
         }
     }
-    m->cpu_hw_pend = hw_mask;
-    sparc_set_irl(&m->cpu, level);
+    *cpu_hw_pend_ptr(m, cid) = hw_mask;
+    sparc_set_irl(cpu_sparc(m, cid), level);
+}
+
+static void update_irl(sun4m_t *m)
+{
+    for (int i = 0; i < m->ncpus; i++) {
+        update_irl_cpu(m, i);
+    }
 }
 
 static void sys_irq(sun4m_t *m, uint32_t bit, bool on)
@@ -141,7 +224,11 @@ static uint32_t counter_value(const sun4m_t *m, const sun4m_counter_t *c)
 
 static void plan_events(sun4m_t *m)
 {
-    uint64_t t = m->counter[0].next < m->counter[1].next ? m->counter[0].next : m->counter[1].next;
+    uint64_t t = m->counter[0].next;
+    for (int i = 0; i < m->ncpus; i++) {
+        uint64_t cn = cpu_counter(m, i)->next;
+        if (cn < t) { t = cn; }
+    }
     for (int i = 0; i < 2; i++) {
         uint64_t s = z8530_next_event(&m->scc[i]);
         if (s < t) { t = s; }
@@ -229,18 +316,25 @@ static void events(sun4m_t *m)
         mouse_pump(m);
     }
     bool changed = false;
-    for (int i = 0; i < 2; i++) {
-        sun4m_counter_t *c = &m->counter[i];
+    {
+        sun4m_counter_t *c = &m->counter[0];
         while (now >= c->next) {
             c->base_clk = c->next;
             c->base_val = c->limit ? 1 : 0;
-            if (i == 0) {
+            c->reached = true;
+            m->sys_int_pend |= SYSINT_TIMER10;
+            changed = true;
+            counter_plan(m, c);
+        }
+    }
+    for (int i = 0; i < m->ncpus; i++) {
+        sun4m_counter_t *c = cpu_counter(m, i);
+        while (now >= c->next) {
+            c->base_clk = c->next;
+            c->base_val = c->limit ? 1 : 0;
+            if (!(m->timer_cfg & (1u << i))) {
                 c->reached = true;
-                m->sys_int_pend |= SYSINT_TIMER10;
-                changed = true;
-            } else if (!(m->timer_cfg & 1u)) {
-                c->reached = true;
-                m->cpu_int_pend |= (1u << 14);
+                *cpu_int_pend_ptr(m, i) |= (1u << 14);
                 changed = true;
             }
             counter_plan(m, c);
@@ -806,10 +900,15 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
                 *v = (*v << 8) | nvram_read8(m, off + (uint32_t)i);
             }
             return 0;
-        case 0x03: /* Slavio Counters: +0x00000 CPU0 L14, +0x10000 System L10 */ {
+        case 0x03: /* Slavio Counters: +0x00000..+0x03000 CPU 0..3 L14, +0x10000 System L10 */ {
             events(m);
             bool is_sys = (off & 0x10000u) != 0;
-            sun4m_counter_t *c = &m->counter[is_sys ? 0 : 1];
+            int cid = (int)((off >> 12) & 3u);
+            if (!is_sys && cid >= m->ncpus) {
+                *v = 0;
+                return 0;
+            }
+            sun4m_counter_t *c = is_sys ? &m->counter[0] : cpu_counter(m, cid);
             uint32_t reg = off & 0x1Cu;
             uint32_t w = 0;
             if (reg == 0x00) { /* Limit (read clears reached) */
@@ -818,7 +917,7 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
                 if (is_sys) {
                     m->sys_int_pend &= ~SYSINT_TIMER10;
                 } else {
-                    m->cpu_int_pend &= ~(1u << 14);
+                    *cpu_int_pend_ptr(m, cid) &= ~(1u << 14);
                 }
                 update_irl(m);
             } else if (reg == 0x04) { /* Counter */
@@ -831,7 +930,7 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
             *v = lanes_get(w, off, size);
             return 0;
         }
-        case 0x04: /* Slavio Interrupt Controller: +0x00000 CPU0, +0x10000 System */ {
+        case 0x04: /* Slavio Interrupt Controller: +0x00000..+0x03000 CPU 0..3, +0x10000 System */ {
             uint32_t w = 0;
             if (off & 0x10000u) {
                 switch (off & 0x1Cu) {
@@ -841,8 +940,9 @@ static int phys_read(sun4m_t *m, uint64_t pa, int size, uint32_t *v)
                 default: w = 0; break;
                 }
             } else {
-                if ((off & 0xFCu) == 0x00) {
-                    w = (m->cpu_int_pend & 0xFFFF0000u) | m->cpu_hw_pend;
+                int cid = (int)((off >> 12) & 3u);
+                if (cid < m->ncpus && (off & 0xFCu) == 0x00) {
+                    w = (*cpu_int_pend_ptr(m, cid) & 0xFFFF0000u) | *cpu_hw_pend_ptr(m, cid);
                 }
             }
             *v = lanes_get(w, off, size);
@@ -1009,7 +1109,11 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
             return 0;
         case 0x03: {
             bool is_sys = (off & 0x10000u) != 0;
-            sun4m_counter_t *c = &m->counter[is_sys ? 0 : 1];
+            int cid = (int)((off >> 12) & 3u);
+            if (!is_sys && cid >= m->ncpus) {
+                return 0;
+            }
+            sun4m_counter_t *c = is_sys ? &m->counter[0] : cpu_counter(m, cid);
             uint32_t reg = off & 0x1Cu;
             if (reg == 0x00) {
                 c->limit = (v >> 10) & (COUNT_WRAP - 1);
@@ -1017,7 +1121,7 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
                 if (is_sys) {
                     m->sys_int_pend &= ~SYSINT_TIMER10;
                 } else {
-                    m->cpu_int_pend &= ~(1u << 14);
+                    *cpu_int_pend_ptr(m, cid) &= ~(1u << 14);
                 }
                 counter_restart(m, c, 1);
                 update_irl(m);
@@ -1029,9 +1133,11 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
                 soon(m);
             } else if (reg == 0x10 && is_sys) {
                 m->timer_cfg = v;
-                if (v & 1u) {
-                    m->counter[1].reached = false;
-                    m->cpu_int_pend &= ~(1u << 14);
+                for (int i = 0; i < m->ncpus; i++) {
+                    if (v & (1u << i)) {
+                        cpu_counter(m, i)->reached = false;
+                        *cpu_int_pend_ptr(m, i) &= ~(1u << 14);
+                    }
                 }
                 update_irl(m);
             }
@@ -1046,10 +1152,19 @@ static int phys_write(sun4m_t *m, uint64_t pa, int size, uint32_t v)
                 default: break;
                 }
             } else {
-                switch (off & 0x1Cu) {
-                case 0x04: m->cpu_int_pend &= ~v; break; /* Clear */
-                case 0x08: m->cpu_int_pend |= v;  break; /* Set */
-                default: break;
+                int cid = (int)((off >> 12) & 3u);
+                if (cid < m->ncpus) {
+                    switch (off & 0x1Cu) {
+                    case 0x04: *cpu_int_pend_ptr(m, cid) &= ~v; break; /* Clear */
+                    case 0x08:
+                        *cpu_int_pend_ptr(m, cid) |= v;                /* Set / IPI */
+                        if (cid > 0 && (v & 0xFFFE0000u) && !m->aux_cpu[cid - 1].running) {
+                            m->aux_cpu[cid - 1].running = true;
+                            cpu_sync_clk(&m->aux_cpu[cid - 1].cpu, sparc_clk(&m->cpu));
+                        }
+                        break;
+                    default: break;
+                    }
                 }
             }
             update_irl(m);
@@ -1108,21 +1223,23 @@ static uint8_t *fast_page(sun4m_t *m, uint64_t pa, bool write)
 static int bus_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
 {
     sun4m_t *m = ctx;
+    int cid = m->cur_cpu;
     bool super = (asi == SPARC_ASI_SUPER_INSN);
     uint32_t tag = (addr & ~0xFFFu) | (uint32_t)super;
-    sun4m_tlb_t *t = &m->itlb[(addr >> 12) & 63];
-    if (t->tag == tag && t->gen == m->mmu_gen) {
+    uint32_t gen = *cpu_mmu_gen(m, cid);
+    sun4m_tlb_t *t = &cpu_itlb(m, cid)[(addr >> 12) & 63];
+    if (t->tag == tag && t->gen == gen) {
         *insn = be_get(t->base + (addr & 0xFFFu), 4);
         return 0;
     }
     uint64_t pa = 0;
-    if (!srmmu_translate(&m->mmu, addr, super, SRMMU_FETCH, &pa, NULL, NULL)) {
+    if (!srmmu_translate(cpu_mmu(m, cid), addr, super, SRMMU_FETCH, &pa, NULL, NULL)) {
         return 1;
     }
     uint8_t *base = fast_page(m, pa, false);
     if (base) {
         t->tag = tag;
-        t->gen = m->mmu_gen;
+        t->gen = gen;
         t->base = base;
         *insn = be_get(base + (addr & 0xFFFu), 4);
         return 0;
@@ -1132,15 +1249,18 @@ static int bus_fetch(void *ctx, int asi, uint32_t addr, uint32_t *insn)
 
 static const uint8_t *bus_fetch_page(void *ctx, int asi, uint32_t addr)
 {
-    const sun4m_t *m = ctx;
-    const sun4m_tlb_t *t = &m->itlb[(addr >> 12) & 63];
+    sun4m_t *m = ctx;
+    int cid = m->cur_cpu;
+    const sun4m_tlb_t *t = &cpu_itlb(m, cid)[(addr >> 12) & 63];
     uint32_t tag = (addr & ~0xFFFu) | (uint32_t)(asi == SPARC_ASI_SUPER_INSN);
-    return (t->tag == tag && t->gen == m->mmu_gen) ? t->base : NULL;
+    return (t->tag == tag && t->gen == *cpu_mmu_gen(m, cid)) ? t->base : NULL;
 }
 
 static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
 {
     sun4m_t *m = ctx;
+    int cid = m->cur_cpu;
+    srmmu_t *mmu = cpu_mmu(m, cid);
     if (asi >= 0x20 && asi <= 0x2F) {
         /* 36-bit physical bypass ASI */
         uint64_t pa = ((uint64_t)(asi & 0xF) << 32) | addr;
@@ -1153,15 +1273,16 @@ static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
     case SPARC_ASI_SUPER_DATA: {
         bool super = (asi & 1) != 0;
         uint32_t tag = (addr & ~0xFFFu) | (uint32_t)super;
-        sun4m_tlb_t *t = &m->rtlb[(addr >> 12) & 63];
-        if (t->tag == tag && t->gen == m->mmu_gen && asi >= SPARC_ASI_USER_DATA) {
+        uint32_t gen = *cpu_mmu_gen(m, cid);
+        sun4m_tlb_t *t = &cpu_rtlb(m, cid)[(addr >> 12) & 63];
+        if (t->tag == tag && t->gen == gen && asi >= SPARC_ASI_USER_DATA) {
             *v = be_get(t->base + (addr & 0xFFFu), size);
             return 0;
         }
         uint64_t pa = 0;
         bool nf = false;
         int kind = (asi == SPARC_ASI_USER_INSN || asi == SPARC_ASI_SUPER_INSN) ? SRMMU_FETCH : SRMMU_READ;
-        if (!srmmu_translate(&m->mmu, addr, super, kind, &pa, NULL, &nf)) {
+        if (!srmmu_translate(mmu, addr, super, kind, &pa, NULL, &nf)) {
             if (nf) {
                 *v = 0;
                 return 0;
@@ -1171,16 +1292,16 @@ static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
         uint8_t *base = fast_page(m, pa, false);
         if (base && asi >= SPARC_ASI_USER_DATA) {
             t->tag = tag;
-            t->gen = m->mmu_gen;
+            t->gen = gen;
             t->base = base;
             *v = be_get(base + (addr & 0xFFFu), size);
             return 0;
         }
         if (phys_read(m, pa, size, v)) {
-            m->mmu.fsr = SRMMU_FSR_FAV | (SRMMU_FT_ACCESS_BUS << SRMMU_FSR_FT_SHIFT) |
-                         ((uint32_t)(super ? 1u : 0u) << SRMMU_FSR_AT_SHIFT);
-            m->mmu.far = addr;
-            if (m->mmu.cr & SRMMU_CR_NF) {
+            mmu->fsr = SRMMU_FSR_FAV | (SRMMU_FT_ACCESS_BUS << SRMMU_FSR_FT_SHIFT) |
+                       ((uint32_t)(super ? 1u : 0u) << SRMMU_FSR_AT_SHIFT);
+            mmu->far = addr;
+            if (mmu->cr & SRMMU_CR_NF) {
                 *v = 0;
                 return 0;
             }
@@ -1189,25 +1310,25 @@ static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
         return 0;
     }
     case 0x03: /* SRMMU Probe */
-        *v = srmmu_probe(&m->mmu, addr);
+        *v = srmmu_probe(mmu, addr);
         return 0;
     case 0x04: /* SRMMU Registers */
-        *v = srmmu_reg_read(&m->mmu, addr);
+        *v = srmmu_reg_read(mmu, addr);
         return 0;
     case 0x06: /* SuperSPARC TLB CAM Diagnostic: [17:12]=entry(0..63), [9:8]=field */
-        *v = m->tlb_diag[(addr >> 8) & 3][(addr >> 12) & 63];
+        *v = cpu_tlb_diag(m, cid)[(addr >> 8) & 3][(addr >> 12) & 63];
         return 0;
     case 0x0C: *v = be_get(m->icache_tag + (((addr >> 20) & 0x800u) | (addr & 0x7FFu)), size); return 0;
     case 0x0D: *v = be_get(m->icache_data + (addr & (sizeof(m->icache_data) - 1)), size); return 0;
     case 0x0E: *v = be_get(m->dcache_tag + (((addr >> 20) & 0x800u) | (addr & 0x7FFu)), size); return 0;
     case 0x0F: *v = be_get(m->dcache_data + (addr & (sizeof(m->dcache_data) - 1)), size); return 0;
-    case 0x38: /* SuperSPARC MBus Port / Action register (CPU 0 = MID 8) */
-        *v = 0x00000008u;
+    case 0x38: /* SuperSPARC MBus Port / Action register (MID = 8 + cpu_id) */
+        *v = 8u + (uint32_t)cid;
         return 0;
     case 0x02:
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
     case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
-    case 0x4C: *v = m->asi4c; return 0;
+    case 0x4C: *v = *cpu_asi4c(m, cid); return 0;
     case 0x30: case 0x31: case 0x32: case 0x33: case 0x36: case 0x37: case 0x39:
         /* SuperSPARC cache / diagnostic ASIs */
         *v = 0;
@@ -1225,6 +1346,8 @@ static int bus_read(void *ctx, int asi, uint32_t addr, int size, uint32_t *v)
 static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
 {
     sun4m_t *m = ctx;
+    int cid = m->cur_cpu;
+    srmmu_t *mmu = cpu_mmu(m, cid);
     if (asi >= 0x20 && asi <= 0x2F) {
         uint64_t pa = ((uint64_t)(asi & 0xF) << 32) | addr;
         return phys_write(m, pa, size, v);
@@ -1236,39 +1359,41 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
     case SPARC_ASI_SUPER_DATA: {
         bool super = (asi & 1) != 0;
         uint32_t tag = (addr & ~0xFFFu) | (uint32_t)super;
-        sun4m_tlb_t *t = &m->wtlb[(addr >> 12) & 63];
-        if (t->tag == tag && t->gen == m->mmu_gen && asi >= SPARC_ASI_USER_DATA) {
+        uint32_t gen = *cpu_mmu_gen(m, cid);
+        sun4m_tlb_t *t = &cpu_wtlb(m, cid)[(addr >> 12) & 63];
+        if (t->tag == tag && t->gen == gen && asi >= SPARC_ASI_USER_DATA) {
             be_put(t->base + (addr & 0xFFFu), size, v);
             return 0;
         }
         uint64_t pa = 0;
         bool nf = false;
-        if (!srmmu_translate(&m->mmu, addr, super, SRMMU_WRITE, &pa, NULL, &nf)) {
+        if (!srmmu_translate(mmu, addr, super, SRMMU_WRITE, &pa, NULL, &nf)) {
             return nf ? 0 : 1;
         }
         uint8_t *base = fast_page(m, pa, true);
         if (base && asi >= SPARC_ASI_USER_DATA) {
             t->tag = tag;
-            t->gen = m->mmu_gen;
+            t->gen = gen;
             t->base = base;
             be_put(base + (addr & 0xFFFu), size, v);
             return 0;
         }
         if (phys_write(m, pa, size, v)) {
-            m->mmu.fsr = SRMMU_FSR_FAV | (SRMMU_FT_ACCESS_BUS << SRMMU_FSR_FT_SHIFT) |
-                         ((uint32_t)(super ? 5u : 4u) << SRMMU_FSR_AT_SHIFT);
-            m->mmu.far = addr;
-            return (m->mmu.cr & SRMMU_CR_NF) ? 0 : 1;
+            mmu->fsr = SRMMU_FSR_FAV | (SRMMU_FT_ACCESS_BUS << SRMMU_FSR_FT_SHIFT) |
+                       ((uint32_t)(super ? 5u : 4u) << SRMMU_FSR_AT_SHIFT);
+            mmu->far = addr;
+            return (mmu->cr & SRMMU_CR_NF) ? 0 : 1;
         }
         return 0;
     }
     case 0x03: { /* SRMMU Flush */
         uint32_t ftype = (addr >> 8) & 0xFu;
         uint32_t fva = addr & ~0xFFFu;
-        uint32_t fctx = m->mmu.ctx & 0xFFFFu;
+        uint32_t fctx = mmu->ctx & 0xFFFFu;
+        uint32_t (*td)[64] = cpu_tlb_diag(m, cid);
         for (int i = 0; i < 64; i++) {
-            uint32_t eva = m->tlb_diag[0][i];
-            uint32_t ectx = m->tlb_diag[1][i] & 0xFFFFu;
+            uint32_t eva = td[0][i];
+            uint32_t ectx = td[1][i] & 0xFFFFu;
             bool match = false;
             switch (ftype) {
             case 0: match = (ectx == fctx) && ((eva & 0xFFFFF000u) == (fva & 0xFFFFF000u)); break;
@@ -1278,21 +1403,21 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
             case 4: match = true; break;
             default: break;
             }
-            if (match && !(m->tlb_diag[3][i] & 1u)) {
-                m->tlb_diag[2][i] &= ~0x20u;
+            if (match && !(td[3][i] & 1u)) {
+                td[2][i] &= ~0x20u;
             }
         }
-        flush_tlb(m);
+        flush_tlb_cpu(m, cid);
         return 0;
     }
     case 0x04: /* SRMMU Registers */
-        srmmu_reg_write(&m->mmu, addr, v);
+        srmmu_reg_write(mmu, addr, v);
         if (((addr >> 8) & 0xF) <= 2) {
-            flush_tlb(m);
+            flush_tlb_cpu(m, cid);
         }
         return 0;
     case 0x06: /* SuperSPARC TLB CAM Diagnostic */
-        m->tlb_diag[(addr >> 8) & 3][(addr >> 12) & 63] = v;
+        cpu_tlb_diag(m, cid)[(addr >> 8) & 3][(addr >> 12) & 63] = v;
         return 0;
     case 0x0C:
         if (addr & 0x80000000u) {
@@ -1343,7 +1468,7 @@ static int bus_write(void *ctx, int asi, uint32_t addr, int size, uint32_t v)
     case 0x02:
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
     case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
-    case 0x4C: m->asi4c = v; return 0;
+    case 0x4C: *cpu_asi4c(m, cid) = v; return 0;
     case 0x30: case 0x31: case 0x32: case 0x33: case 0x38: case 0x39:
         return 0;
     default:
@@ -1362,15 +1487,18 @@ void sun4m_init(sun4m_t *m, const sun4m_config_t *cfg)
     memset(m, 0, sizeof(*m));
     m->cfg = *cfg;
     m->clk_us = SUN4M_CPU_HZ / 1000000u;
+    m->ncpus = cfg->ncpus >= 1 && cfg->ncpus <= SUN4M_MAX_CPUS ? cfg->ncpus : 1;
+    m->cur_cpu = 0;
 
     /* TMS390Z50 SuperSPARC: 8 windows, impl=4, ver=0, fpu_ver=1 (FPU enabled), SPARC v8 */
     const sparc_model_t cpu = { .nwindows = 8, .impl = 4, .ver = 0, .fpu_ver = 1, .v8 = true };
     const sparc_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write,
                               .fetch_page = bus_fetch_page };
-    sparc_init(&m->cpu, &cpu, &bus);
-
     const srmmu_mem_t mmem = { .ctx = m, .read32 = phys_ram_read32, .write32 = phys_ram_write32 };
-    srmmu_init(&m->mmu, 0, 1, 0xFFFF, &mmem); /* TMS390Z50: impl=0, ver=1 */
+    for (int i = 0; i < m->ncpus; i++) {
+        sparc_init(cpu_sparc(m, i), &cpu, &bus);
+        srmmu_init(cpu_mmu(m, i), 0, 1, 0xFFFF, &mmem); /* TMS390Z50: impl=0, ver=1 */
+    }
 
     z8530_config_t scc = { .pclk = 4915200, .time_hz = SUN4M_CPU_HZ, .ctx = m, .tx = scc0_tx, .irq = scc0_irq };
     z8530_init(&m->scc[0], &scc);
@@ -1424,8 +1552,16 @@ static void do_reset(sun4m_t *m, uint32_t reason)
 {
     m->resets++;
     m->reset_pending = false;
-    srmmu_reset(&m->mmu);
-    m->mmu.reset = reason;
+    m->cur_cpu = 0;
+    for (int i = 0; i < m->ncpus; i++) {
+        srmmu_reset(cpu_mmu(m, i));
+        cpu_mmu(m, i)->reset = reason;
+        *cpu_int_pend_ptr(m, i) = 0;
+        *cpu_hw_pend_ptr(m, i) = 0;
+        if (i > 0) {
+            m->aux_cpu[i - 1].running = false;
+        }
+    }
     flush_tlb(m);
 
     if (reason == 0) {
@@ -1466,12 +1602,15 @@ static void do_reset(sun4m_t *m, uint32_t reason)
     m->kbd_head = m->kbd_tail = 0;
 
     m->timer_cfg = 0;
-    for (int i = 0; i < 2; i++) {
-        m->counter[i] = (sun4m_counter_t){ .limit = 0, .base_clk = now, .base_val = 0 };
-        counter_plan(m, &m->counter[i]);
+    m->counter[0] = (sun4m_counter_t){ .limit = 0, .base_clk = now, .base_val = 0 };
+    counter_plan(m, &m->counter[0]);
+    for (int i = 0; i < m->ncpus; i++) {
+        sun4m_counter_t *c = cpu_counter(m, i);
+        *c = (sun4m_counter_t){ .limit = 0, .base_clk = now, .base_val = 0 };
+        counter_plan(m, c);
+        sparc_reset(cpu_sparc(m, i));
+        cpu_sync_clk(cpu_sparc(m, i), now);
     }
-
-    sparc_reset(&m->cpu);
     update_irl(m);
     plan_events(m);
 }
@@ -1496,11 +1635,39 @@ void sun4m_run(sun4m_t *m, uint32_t clocks)
             continue;
         }
         uint64_t slice = m->next_event < end ? m->next_event : end;
-        sparc_run(&m->cpu, slice);
-        if (m->cpu.error_mode) {
-            log_msg(m, "watchdog reset (tt %02llX, PC %08X)", m->cpu.last_tt, m->cpu.pc);
-            do_reset(m, 1);
-            continue;
+        if (m->ncpus <= 1) {
+            m->cur_cpu = 0;
+            sparc_run(&m->cpu, slice);
+            if (m->cpu.error_mode) {
+                log_msg(m, "watchdog reset (tt %02llX, PC %08X)", m->cpu.last_tt, m->cpu.pc);
+                do_reset(m, 1);
+                continue;
+            }
+        } else {
+            uint64_t q = sparc_clk(&m->cpu) + 2048u;
+            if (q > slice) {
+                q = slice;
+            }
+            m->cur_cpu = 0;
+            sparc_run(&m->cpu, q);
+            if (m->cpu.error_mode) {
+                log_msg(m, "watchdog reset (tt %02llX, PC %08X)", m->cpu.last_tt, m->cpu.pc);
+                do_reset(m, 1);
+                continue;
+            }
+            uint64_t target = sparc_clk(&m->cpu);
+            for (int i = 1; i < m->ncpus; i++) {
+                if (!m->aux_cpu[i - 1].running) {
+                    cpu_sync_clk(&m->aux_cpu[i - 1].cpu, target);
+                    continue;
+                }
+                m->cur_cpu = i;
+                sparc_run(&m->aux_cpu[i - 1].cpu, target);
+                if (m->aux_cpu[i - 1].cpu.error_mode) {
+                    m->aux_cpu[i - 1].running = false;
+                }
+            }
+            m->cur_cpu = 0;
         }
         if (sparc_clk(&m->cpu) >= m->next_event) {
             events(m);

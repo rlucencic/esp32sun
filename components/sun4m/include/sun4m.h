@@ -29,6 +29,7 @@
 #define SUN4M_NVRAM_BYTES   8192u
 #define SUN4M_CPU_HZ        50000000u   /* 50 MHz TMS390Z50 SuperSPARC */
 #define SUN4M_IDPROM_SS20   0x72u       /* sun4m SPARCstation 20 */
+#define SUN4M_MAX_CPUS      4           /* up to 4 MBus CPUs (MID 8..11) */
 
 /* Serial lines (same numbering as sun4c) */
 enum {
@@ -51,6 +52,7 @@ typedef struct {
     uint8_t *fb_ram;
     void (*net_send)(void *ctx, const uint8_t *frame, int len);
     void (*audio_out)(void *ctx, int16_t sample);
+    int ncpus;                      /* 1 (default/0), 2, or 4 MBus CPUs */
     void *ctx;
 } sun4m_config_t;
 
@@ -69,10 +71,29 @@ typedef struct {
     uint8_t *base;                  /* host pointer to 4 KB page */
 } sun4m_tlb_t;
 
+/* Secondary CPU state for sun4m SMP (CPUs 1..SUN4M_MAX_CPUS-1, MID 9..11) */
+typedef struct {
+    sparc_t cpu;
+    srmmu_t mmu;
+    sun4m_tlb_t itlb[64];
+    sun4m_tlb_t rtlb[64];
+    sun4m_tlb_t wtlb[64];
+    uint32_t mmu_gen;
+    uint32_t asi4c;
+    uint32_t tlb_diag[4][64];
+    uint32_t int_pend;
+    uint32_t hw_pend;
+    sun4m_counter_t counter;        /* per-CPU Slavio L14 counter */
+    bool running;                   /* woken by IPI / cross-call */
+} sun4m_aux_cpu_t;
+
 typedef struct {
     sun4m_config_t cfg;
     sparc_t cpu;
     srmmu_t mmu;
+    int ncpus;                      /* 1..SUN4M_MAX_CPUS */
+    int cur_cpu;                    /* active CPU index during execution */
+    sun4m_aux_cpu_t aux_cpu[SUN4M_MAX_CPUS - 1];
 
     /* Software TLBs (invalidated on mmu_gen++) */
     sun4m_tlb_t itlb[64];
